@@ -6,6 +6,41 @@ function sblogText(key, fallback, variables = {}) {
   ));
 }
 
+function readStorage(storage, key) {
+  try { return storage.getItem(key); } catch { return null; }
+}
+
+function writeStorage(storage, key, value) {
+  try {
+    if (value === null) storage.removeItem(key);
+    else storage.setItem(key, value);
+  } catch {
+    // Controls remain usable when browser storage is unavailable.
+  }
+}
+
+function isSafeAssetUrl(url) {
+  if (typeof url !== "string" || url.trim() === "") return false;
+  try {
+    const parsed = new URL(url, window.location.href);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function isBackdropClick(dialog, event) {
+  if (event.target !== dialog) return false;
+  const rect = dialog.getBoundingClientRect();
+  return event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom;
+}
+
+function padParagraph(before, after, text) {
+  const leading = before === "" || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+  const trailing = after === "" || after.startsWith("\n\n") ? "" : after.startsWith("\n") ? "\n" : "\n\n";
+  return { leading, trailing, text: `${leading}${text}${trailing}` };
+}
+
 let adminEditorLeaveWarning = null;
 let adminConfirmOpen = false;
 
@@ -89,11 +124,7 @@ function showAdminConfirm(message, {
       }
     });
     dialog.addEventListener("click", (event) => {
-      if (event.target !== dialog) return;
-      const rect = dialog.getBoundingClientRect();
-      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) {
-        dialog.close("cancel");
-      }
+      if (isBackdropClick(dialog, event)) dialog.close("cancel");
     });
     dialog.addEventListener("close", () => {
       const confirmed = dialog.returnValue === "confirm";
@@ -151,7 +182,7 @@ function initAdminConfirmations() {
 
 async function initAutomaticUpdateCheck() {
   const marker = document.querySelector("[data-admin-update-check]");
-  if (!marker || typeof window.fetch !== "function") return;
+  if (!marker) return;
   try {
     const response = await fetch(marker.dataset.url, {
       method: "POST",
@@ -161,17 +192,19 @@ async function initAutomaticUpdateCheck() {
     });
     if (!response.ok) return;
     const result = await response.json();
-    if (!result.ok || !result.available || document.querySelector("[data-program-update-notice]")) return;
+    if (!result.ok || !result.available || typeof result.details_url !== "string" || document.querySelector("[data-program-update-notice]")) return;
+    const detailsUrl = new URL(result.details_url, window.location.href);
+    if (detailsUrl.origin !== window.location.origin) return;
     const notice = document.createElement("div");
     notice.className = "flash flash--warning admin-global-notice";
     notice.setAttribute("role", "status");
     notice.dataset.programUpdateNotice = "";
     const content = document.createElement("span");
     const title = document.createElement("strong");
-    title.textContent = result.message;
+    title.textContent = String(result.message || "");
     const link = document.createElement("a");
     link.className = "admin-global-notice__action";
-    link.href = result.details_url;
+    link.href = detailsUrl.href;
     link.textContent = marker.dataset.linkLabel;
     content.append(title, " ", link);
     notice.append(content);
@@ -185,7 +218,7 @@ async function initAutomaticUpdateCheck() {
 
 function initCoreUpdate() {
   document.querySelectorAll("[data-core-update]").forEach((form) => {
-    if (!(form instanceof HTMLFormElement) || typeof window.fetch !== "function") return;
+    if (!(form instanceof HTMLFormElement)) return;
     const buttons = new Map();
     let notice;
     const restore = () => {
@@ -246,12 +279,8 @@ function initAdminTheme() {
   const root = document.documentElement;
   const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
   const savedTheme = () => {
-    try {
-      const value = localStorage.getItem("sblog-admin-theme");
-      return value === "light" || value === "dark" ? value : "";
-    } catch (error) {
-      return "";
-    }
+    const value = readStorage(localStorage, "sblog-admin-theme");
+    return value === "light" || value === "dark" ? value : "";
   };
   const applyTheme = (theme, persist = false) => {
     root.dataset.adminTheme = theme;
@@ -263,13 +292,7 @@ function initAdminTheme() {
       control.setAttribute("aria-pressed", theme === "dark" ? "true" : "false");
       control.setAttribute("title", nextLabel);
     });
-    if (persist) {
-      try {
-        localStorage.setItem("sblog-admin-theme", theme);
-      } catch (error) {
-        // The active page still keeps the selected theme when storage is unavailable.
-      }
-    }
+    if (persist) writeStorage(localStorage, "sblog-admin-theme", theme);
   };
 
   applyTheme(root.dataset.adminTheme === "dark" ? "dark" : "light");
@@ -282,16 +305,12 @@ function initAdminTheme() {
   const syncSystemTheme = (event) => {
     if (!savedTheme()) applyTheme(event.matches ? "dark" : "light");
   };
-  if (typeof systemTheme.addEventListener === "function") {
-    systemTheme.addEventListener("change", syncSystemTheme);
-  } else {
-    systemTheme.addListener(syncSystemTheme);
-  }
+  systemTheme.addEventListener("change", syncSystemTheme);
 }
 
 function initThemeManager() {
   const manager = document.querySelector("[data-theme-manager]");
-  if (!(manager instanceof HTMLElement) || typeof window.fetch !== "function") return;
+  if (!(manager instanceof HTMLElement)) return;
 
   const cards = Array.from(manager.querySelectorAll("[data-theme-card]"));
   const forms = Array.from(manager.querySelectorAll("[data-theme-activate]"));
@@ -456,33 +475,25 @@ function initAccountMenus() {
 function initAdminAvatar(container) {
   const image = container.querySelector("[data-admin-avatar-src]");
   if (!(image instanceof HTMLImageElement)) return;
-  const url = image.dataset.adminAvatarSrc;
+  const url = image.dataset.adminAvatarSrc || "";
+  if (!isSafeAssetUrl(url)) {
+    image.remove();
+    return;
+  }
   const storageKey = "sblog-admin-avatar-failure";
-  try {
-    const failure = JSON.parse(sessionStorage.getItem(storageKey) || "null");
-    const age = Date.now() - Number(failure?.time);
-    if (failure?.url === url && age >= 0 && age < 5 * 60 * 1000) {
-      image.remove();
-      return;
-    }
-  } catch (error) {
-    // Loading remains available when browser storage is unavailable.
+  let failure = null;
+  try { failure = JSON.parse(readStorage(sessionStorage, storageKey) || "null"); } catch { failure = null; }
+  const age = Date.now() - Number(failure?.time);
+  if (failure?.url === url && age >= 0 && age < 5 * 60 * 1000) {
+    image.remove();
+    return;
   }
   image.addEventListener("load", () => {
     image.hidden = false;
-    try {
-      const failure = JSON.parse(sessionStorage.getItem(storageKey) || "null");
-      if (failure?.url === url) sessionStorage.removeItem(storageKey);
-    } catch (error) {
-      // The loaded avatar does not depend on browser storage.
-    }
+    if (failure?.url === url) writeStorage(sessionStorage, storageKey, null);
   }, { once: true });
   image.addEventListener("error", () => {
-    try {
-      sessionStorage.setItem(storageKey, JSON.stringify({ url, time: Date.now() }));
-    } catch (error) {
-      // The initial remains visible when failures cannot be remembered.
-    }
+    writeStorage(sessionStorage, storageKey, JSON.stringify({ url, time: Date.now() }));
     image.remove();
   }, { once: true });
   image.src = url;
@@ -495,26 +506,27 @@ function initAdminNavigation() {
   const toggle = document.querySelector("[data-admin-nav-toggle]");
   const closeControls = document.querySelectorAll("[data-admin-nav-close]");
   const mobile = window.matchMedia("(max-width: 760px)");
-  const compact = window.matchMedia("(min-width: 761px) and (max-width: 1280px)");
-  const expand = sidebar?.querySelector("[data-admin-side-expand]");
+  const desktop = window.matchMedia("(min-width: 761px)");
   if (!(sidebar instanceof HTMLElement) || !(toggle instanceof HTMLButtonElement)) return;
 
-  let sidebarExpanded = false;
-  try {
-    sidebarExpanded = localStorage.getItem("sblog-admin-sidebar-expanded") === "1";
-  } catch (error) {
-    // The control remains usable when storage is unavailable.
-  }
-  const syncSidebar = () => {
-    const expanded = compact.matches && sidebarExpanded;
-    body.classList.toggle("admin-side-expanded", expanded);
-    if (expand instanceof HTMLButtonElement) {
-      const label = expanded ? expand.dataset.collapseLabel : expand.dataset.expandLabel;
-      expand.setAttribute("aria-expanded", expanded ? "true" : "false");
-      expand.setAttribute("aria-label", label);
-      expand.setAttribute("title", label);
-    }
+  // Above the phone breakpoint the navigation groups are dropdowns: one open at a time, closed from outside.
+  const groups = Array.from(sidebar.querySelectorAll("[data-admin-nav-group]"));
+  const closeGroups = (keep = () => false) => {
+    groups.forEach((group) => {
+      if (keep(group)) return;
+      group.open = false;
+      group.classList.remove("is-open");
+    });
   };
+  groups.forEach((group) => {
+    group.addEventListener("toggle", () => {
+      group.classList.toggle("is-open", desktop.matches && group.open);
+      if (desktop.matches && group.open) closeGroups((other) => other === group);
+    });
+  });
+  document.addEventListener("click", (event) => {
+    if (desktop.matches) closeGroups((group) => group.contains(event.target));
+  });
 
   const setOpen = (open, restoreFocus = false) => {
     const mobileOpen = mobile.matches && open;
@@ -545,43 +557,19 @@ function initAdminNavigation() {
   };
 
   toggle.addEventListener("click", () => setOpen(!body.classList.contains("admin-nav-open"), true));
-  if (expand instanceof HTMLButtonElement) {
-    expand.addEventListener("click", () => {
-      sidebarExpanded = !sidebarExpanded;
-      try {
-        localStorage.setItem("sblog-admin-sidebar-expanded", sidebarExpanded ? "1" : "0");
-      } catch (error) {
-        // Keep the current page state even when storage is unavailable.
-      }
-      syncSidebar();
-    });
-  }
-  sidebar.querySelectorAll("[data-admin-nav-group] > summary").forEach((summary) => {
-    summary.addEventListener("click", (event) => {
-      if (!compact.matches || sidebarExpanded || !(expand instanceof HTMLButtonElement)) return;
-      event.preventDefault();
-      expand.click();
-      const group = summary.parentElement;
-      if (group instanceof HTMLDetailsElement) group.open = true;
-    });
-  });
   closeControls.forEach((control) => control.addEventListener("click", () => setOpen(false, true)));
   sidebar.querySelectorAll("a").forEach((link) => link.addEventListener("click", () => setOpen(false)));
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && body.classList.contains("admin-nav-open")) setOpen(false, true);
+    if (event.key !== "Escape") return;
+    if (body.classList.contains("admin-nav-open")) setOpen(false, true);
+    if (desktop.matches) closeGroups();
   });
   const handleViewportChange = () => setOpen(false);
-  if (typeof mobile.addEventListener === "function") {
-    mobile.addEventListener("change", handleViewportChange);
-  } else {
-    mobile.addListener(handleViewportChange);
-  }
-  if (typeof compact.addEventListener === "function") {
-    compact.addEventListener("change", syncSidebar);
-  } else {
-    compact.addListener(syncSidebar);
-  }
-  syncSidebar();
+  mobile.addEventListener("change", handleViewportChange);
+  // The server opens the current group for the phone drawer; as a dropdown it starts closed.
+  const syncGroups = () => { if (desktop.matches) closeGroups(); };
+  desktop.addEventListener("change", syncGroups);
+  syncGroups();
   setOpen(false);
 }
 
@@ -601,13 +589,7 @@ function initPluginSettingsTabs() {
     panel.querySelector(":scope > .panel__header > h2").textContent.trim().replace(/\s+/g, " ")
   ));
   const storageKey = `sblog-admin-plugin-tab:${slug}:${window.location.pathname}${window.location.search}`;
-  const remember = (index) => {
-    try {
-      sessionStorage.setItem(storageKey, labels[index]);
-    } catch (error) {
-      // Tabs remain usable when browser storage is unavailable.
-    }
-  };
+  const remember = (index) => writeStorage(sessionStorage, storageKey, labels[index]);
   const tablist = document.createElement("nav");
   tablist.className = "admin-plugin-tabs admin-settings-nav";
   tablist.setAttribute("role", "tablist");
@@ -698,13 +680,7 @@ function initPluginSettingsTabs() {
   });
 
   let initialIndex = panelFromHash();
-  if (initialIndex === -1) {
-    try {
-      initialIndex = labels.indexOf(sessionStorage.getItem(storageKey));
-    } catch (error) {
-      initialIndex = -1;
-    }
-  }
+  if (initialIndex === -1) initialIndex = labels.indexOf(readStorage(sessionStorage, storageKey));
   main.insertBefore(tablist, panels[0]);
   activate(initialIndex === -1 ? 0 : initialIndex);
 }
@@ -722,8 +698,12 @@ function initSettingsControls() {
 
   document.querySelectorAll("[data-check-all]").forEach((control) => {
     control.addEventListener("change", () => {
-      const name = control.dataset.checkAll;
-      document.querySelectorAll(`input[name="${name}"]`).forEach((checkbox) => {
+      const name = control.dataset.checkAll || "";
+      if (!name) return;
+      const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(name)
+        : name.replace(/["\\]/g, "\\$&");
+      document.querySelectorAll(`input[name="${escaped}"]`).forEach((checkbox) => {
         checkbox.checked = control.checked;
       });
     });
@@ -926,7 +906,6 @@ function initTagManager() {
   };
 
   const replaceUrl = (url) => {
-    if (typeof window.history?.replaceState !== "function") return;
     window.history.replaceState(null, "", url);
   };
 
@@ -1156,7 +1135,7 @@ function initAttachmentUploader() {
           : sblogText("upload_complete", "上传完成");
         appendMarkdown(uploaded.markdown);
 
-        if (uploaded.is_image) {
+        if (uploaded.is_image && isSafeAssetUrl(uploaded.url)) {
           const image = row.item.querySelector(".attachment-preview img");
           if (image) {
             image.src = uploaded.url;
@@ -1293,7 +1272,7 @@ function initEditorMediaPicker() {
 
     const preview = document.createElement("span");
     preview.className = "media-picker-item__preview";
-    if (item.is_image) {
+    if (item.is_image && isSafeAssetUrl(item.url)) {
       const image = document.createElement("img");
       image.src = item.url;
       image.alt = "";
@@ -1405,11 +1384,7 @@ function initEditorMediaPicker() {
     dialog.close();
   });
   dialog.addEventListener("click", (event) => {
-    if (event.target !== dialog) return;
-    const rect = dialog.getBoundingClientRect();
-    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) {
-      dialog.close();
-    }
+    if (isBackdropClick(dialog, event)) dialog.close();
   });
   dialog.addEventListener("close", () => {
     requestController?.abort();
@@ -1422,11 +1397,7 @@ function initEditorMediaPicker() {
     if (!markdown) return;
     const start = Math.min(editorSelection.start, editor.value.length);
     const end = Math.min(editorSelection.end, editor.value.length);
-    const before = editor.value.slice(0, start);
-    const after = editor.value.slice(end);
-    const leading = before === "" || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
-    const trailing = after === "" || after.startsWith("\n\n") ? "" : after.startsWith("\n") ? "\n" : "\n\n";
-    const replacement = `${leading}${markdown}${trailing}`;
+    const { text: replacement } = padParagraph(editor.value.slice(0, start), editor.value.slice(end), markdown);
     editor.setRangeText(replacement, start, end, "end");
     const cursor = start + replacement.length;
     editorSelection.start = cursor;
@@ -1490,56 +1461,52 @@ function initMarkdownEditor() {
 
   const insertBlock = (block, cursorOffset = block.length, selectionLength = 0) => {
     const start = editor.selectionStart;
-    const before = editor.value.slice(0, start);
-    const after = editor.value.slice(editor.selectionEnd);
-    const leading = before === "" || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
-    const trailing = after === "" || after.startsWith("\n\n") ? "" : after.startsWith("\n") ? "\n" : "\n\n";
-    replaceSelection(`${leading}${block}${trailing}`, leading.length + cursorOffset, selectionLength);
+    const { leading, text } = padParagraph(editor.value.slice(0, start), editor.value.slice(editor.selectionEnd), block);
+    replaceSelection(text, leading.length + cursorOffset, selectionLength);
   };
 
   const applyAction = (action) => {
-    if (action === "bold") wrapSelection("**", "**", sblogText("bold_text", "粗体文本"));
-    if (action === "italic") wrapSelection("*", "*", sblogText("italic_text", "斜体文本"));
-    if (action === "strike") wrapSelection("~~", "~~", sblogText("strikethrough_text", "删除线文本"));
-    if (action === "inline-code") wrapSelection("`", "`", sblogText("code", "代码"));
-    if (action === "quote") prefixLines(() => "> ", /^>\s?/);
-    if (action === "unordered-list") prefixLines(() => "- ", /^[-*+]\s+/);
-    if (action === "ordered-list") prefixLines((index) => `${index + 1}. `, /^\d+[.)]\s+/);
-    if (action === "task-list") prefixLines(() => "- [ ] ", /^[-*+]\s+\[[ xX]]\s+/);
-    if (action === "link") {
-      const selected = editor.value.slice(editor.selectionStart, editor.selectionEnd);
-      const isUrl = /^https?:\/\/\S+$/i.test(selected);
-      const label = isUrl ? sblogText("link_text", "链接文字") : (selected || sblogText("link_text", "链接文字"));
-      const url = isUrl ? selected : "https://";
-      const replacement = `[${label}](${url})`;
-      const selectionOffset = isUrl ? 1 : replacement.indexOf(url);
-      const selectionLength = isUrl ? label.length : url.length;
-      replaceSelection(replacement, selectionOffset, selectionLength);
-    }
-    if (action === "image") {
-      const selected = editor.value.slice(editor.selectionStart, editor.selectionEnd) || sblogText("image_description", "图片描述");
-      const replacement = `![${selected}](https://)`;
-      const urlStart = replacement.indexOf("https://");
-      replaceSelection(replacement, urlStart, "https://".length);
-    }
-    if (action === "table") {
-      const firstHeading = editor.value.slice(editor.selectionStart, editor.selectionEnd) || sblogText("column_1", "列 1");
-      const column2 = sblogText("column_2", "列 2");
-      const column3 = sblogText("column_3", "列 3");
-      const content = sblogText("table_content", "内容");
-      const table = `| ${firstHeading} | ${column2} | ${column3} |\n| --- | --- | --- |\n| ${content} | ${content} | ${content} |`;
-      insertBlock(table, 2, firstHeading.length);
-    }
-    if (action === "code-block") {
-      const selected = editor.value.slice(editor.selectionStart, editor.selectionEnd) || sblogText("enter_code_here", "在这里输入代码");
-      const block = `\`\`\`\n${selected}\n\`\`\``;
-      insertBlock(block, 4);
-    }
-    if (action === "horizontal-rule") insertBlock("---");
-    if (action === "reply-hidden") {
-      const selected = editor.value.slice(editor.selectionStart, editor.selectionEnd)
-        || sblogText("reply_hidden_content", "回复后可见的内容");
-      insertBlock(`[reply]\n${selected}\n[/reply]`, "[reply]\n".length, selected.length);
+    const selected = editor.value.slice(editor.selectionStart, editor.selectionEnd);
+    switch (action) {
+      case "bold": wrapSelection("**", "**", sblogText("bold_text", "粗体文本")); break;
+      case "italic": wrapSelection("*", "*", sblogText("italic_text", "斜体文本")); break;
+      case "strike": wrapSelection("~~", "~~", sblogText("strikethrough_text", "删除线文本")); break;
+      case "inline-code": wrapSelection("`", "`", sblogText("code", "代码")); break;
+      case "quote": prefixLines(() => "> ", /^>\s?/); break;
+      case "unordered-list": prefixLines(() => "- ", /^[-*+]\s+/); break;
+      case "ordered-list": prefixLines((index) => `${index + 1}. `, /^\d+[.)]\s+/); break;
+      case "task-list": prefixLines(() => "- [ ] ", /^[-*+]\s+\[[ xX]]\s+/); break;
+      case "link": {
+        const isUrl = /^https?:\/\/\S+$/i.test(selected);
+        const label = isUrl ? sblogText("link_text", "链接文字") : (selected || sblogText("link_text", "链接文字"));
+        const url = isUrl ? selected : "https://";
+        const replacement = `[${label}](${url})`;
+        replaceSelection(replacement, isUrl ? 1 : replacement.indexOf(url), isUrl ? label.length : url.length);
+        break;
+      }
+      case "image": {
+        const replacement = `![${selected || sblogText("image_description", "图片描述")}](https://)`;
+        replaceSelection(replacement, replacement.indexOf("https://"), "https://".length);
+        break;
+      }
+      case "table": {
+        const firstHeading = selected || sblogText("column_1", "列 1");
+        const content = sblogText("table_content", "内容");
+        const table = `| ${firstHeading} | ${sblogText("column_2", "列 2")} | ${sblogText("column_3", "列 3")} |\n| --- | --- | --- |\n| ${content} | ${content} | ${content} |`;
+        insertBlock(table, 2, firstHeading.length);
+        break;
+      }
+      case "code-block":
+        insertBlock(`\`\`\`\n${selected || sblogText("enter_code_here", "在这里输入代码")}\n\`\`\``, 4);
+        break;
+      case "horizontal-rule":
+        insertBlock("---");
+        break;
+      case "reply-hidden": {
+        const body = selected || sblogText("reply_hidden_content", "回复后可见的内容");
+        insertBlock(`[reply]\n${body}\n[/reply]`, "[reply]\n".length, body.length);
+        break;
+      }
     }
   };
 
@@ -1575,6 +1542,7 @@ function initAiEditor() {
   const instruction = root.querySelector("#ai_instruction");
   const status = root.querySelector("[data-ai-status]");
   const confirm = root.querySelector("[data-ai-confirm]");
+  if (!content || !modal || !instruction || !status || !confirm) return;
 
   const generate = async (source, extraInstruction = "") => {
     const data = new FormData();

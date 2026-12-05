@@ -89,6 +89,7 @@ function initSiteTools() {
   const backToTop = tools.querySelector("[data-back-to-top]");
   const percent = tools.querySelector("[data-scroll-percent]");
   const themeToggle = tools.querySelector("[data-public-theme-toggle]");
+  if (!progress || !backToTop || !percent || !themeToggle) return;
   const root = document.documentElement;
   const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -135,13 +136,11 @@ function initSiteTools() {
     }
     updateThemeToggle();
   });
-  if (typeof systemDark.addEventListener === "function") {
-    systemDark.addEventListener("change", updateThemeToggle);
-  } else {
-    systemDark.addListener(updateThemeToggle);
-  }
+  systemDark.addEventListener("change", updateThemeToggle);
   updateThemeToggle();
 }
 
-document.addEventListener("DOMContentLoaded", initComments);
-document.addEventListener("DOMContentLoaded", initSiteTools);
+document.addEventListener("DOMContentLoaded", () => {
+  initComments();
+  initSiteTools();
+});

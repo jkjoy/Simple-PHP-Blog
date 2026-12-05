@@ -9,6 +9,38 @@ const INSTALL_LOCK_FILE = INSTALL_DATA_DIR . '/install.lock';
 const INSTALL_SETTINGS_CACHE_FILE = INSTALL_CACHE_DIR . '/settings.php';
 const INSTALL_DATABASE_SCHEMA_VERSION = 2;
 
+$installSecure = ((string)($_SERVER['HTTPS'] ?? '') !== '' && strtolower((string)$_SERVER['HTTPS']) !== 'off')
+    || (string)($_SERVER['SERVER_PORT'] ?? '') === '443';
+$installCookiePath = rtrim(str_replace('\\', '/', dirname(str_replace('\\', '/', (string)($_SERVER['SCRIPT_NAME'] ?? '/install.php')))), '/');
+$installCookiePath = $installCookiePath === '' || $installCookiePath === '.' ? '/' : $installCookiePath . '/';
+ini_set('session.use_strict_mode', '1');
+ini_set('session.use_only_cookies', '1');
+ini_set('session.use_trans_sid', '0');
+session_set_cookie_params([
+    'lifetime' => 0,
+    'path' => $installCookiePath,
+    'secure' => $installSecure,
+    'httponly' => true,
+    'samesite' => 'Lax',
+]);
+session_start();
+
+if (!headers_sent()) {
+    header('X-Frame-Options: DENY');
+    header('X-Content-Type-Options: nosniff');
+    header('Referrer-Policy: no-referrer');
+    header('Cache-Control: private, no-store, max-age=0');
+    header('Pragma: no-cache');
+}
+
+function i_csrf_token(): string
+{
+    if (!isset($_SESSION['install_csrf_token']) || !is_string($_SESSION['install_csrf_token']) || $_SESSION['install_csrf_token'] === '') {
+        $_SESSION['install_csrf_token'] = bin2hex(random_bytes(24));
+    }
+    return $_SESSION['install_csrf_token'];
+}
+
 function i_h(string|int|float|bool|null $value): string
 {
     return htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
@@ -86,7 +118,11 @@ function i_t(string $key, array $replace = []): string
             'error_admin_username' => '管理员用户名不能为空。',
             'error_admin_email' => '请填写有效的管理员邮箱地址。',
             'error_password' => '管理员密码不能为空。',
+            'error_password_short' => '管理员密码至少需要 8 个字符。',
+            'error_password_long' => '管理员密码不能超过 72 个字节。',
             'error_password_match' => '两次输入的密码不一致。',
+            'error_csrf' => '请求已失效，请刷新页面后重试。',
+            'error_install_lock' => '无法锁定安装流程，请稍后重试。',
         ],
         'en' => [
             'page_title' => 'Install Blog',
@@ -141,7 +177,11 @@ function i_t(string $key, array $replace = []): string
             'error_admin_username' => 'Administrator username is required.',
             'error_admin_email' => 'Enter a valid administrator email address.',
             'error_password' => 'Administrator password is required.',
+            'error_password_short' => 'Administrator password must be at least 8 characters.',
+            'error_password_long' => 'Administrator password must not exceed 72 bytes.',
             'error_password_match' => 'The passwords do not match.',
+            'error_csrf' => 'This request has expired. Refresh the page and try again.',
+            'error_install_lock' => 'Unable to lock the installation process. Try again.',
         ],
     ];
 
@@ -206,25 +246,29 @@ function i_is_installed(): bool
 
 function i_ensure_dirs(): void
 {
-    if (!is_dir(INSTALL_DATA_DIR)) {
-        mkdir(INSTALL_DATA_DIR, 0755, true);
+    foreach ([INSTALL_DATA_DIR, INSTALL_CACHE_DIR, __DIR__ . '/uploads', __DIR__ . '/themes', __DIR__ . '/plugins'] as $dir) {
+        if (!is_dir($dir)) {
+            mkdir($dir, 0755, true);
+        }
     }
+    $htaccess = __DIR__ . '/uploads/.htaccess';
+    if (!is_file($htaccess)) {
+        $rules = "# SBlog upload protection\nRewriteEngine On\nRewriteRule (^|/)\\. - [F,L]\nRewriteRule \\.(?:php[0-9]*|phtml|phar|cgi|pl|py|rb|asp|aspx|jsp)(?:[./]|$) - [F,L,NC]\n<IfModule mod_headers.c>\n  Header set X-Content-Type-Options nosniff\n</IfModule>\n";
+        @file_put_contents($htaccess, $rules, LOCK_EX);
+    }
+}
 
-    if (!is_dir(INSTALL_CACHE_DIR)) {
-        mkdir(INSTALL_CACHE_DIR, 0755, true);
+function i_write_php_file(string $path, mixed $data): void
+{
+    $code = "<?php\nreturn " . var_export($data, true) . ";\n";
+    $tmp = dirname($path) . '/.' . basename($path) . '.' . bin2hex(random_bytes(4)) . '.tmp';
+    if (@file_put_contents($tmp, $code, LOCK_EX) !== false && @rename($tmp, $path)) {
+        if (function_exists('opcache_invalidate')) { @opcache_invalidate($path, true); }
+        return;
     }
-
-    if (!is_dir(__DIR__ . '/uploads')) {
-        mkdir(__DIR__ . '/uploads', 0755, true);
-    }
-
-    if (!is_dir(__DIR__ . '/themes')) {
-        mkdir(__DIR__ . '/themes', 0755, true);
-    }
-
-    if (!is_dir(__DIR__ . '/plugins')) {
-        mkdir(__DIR__ . '/plugins', 0755, true);
-    }
+    @unlink($tmp);
+    file_put_contents($path, $code, LOCK_EX);
+    if (function_exists('opcache_invalidate')) { @opcache_invalidate($path, true); }
 }
 
 function i_environment_checks(): array
@@ -256,7 +300,7 @@ function i_environment_ready(array $checks): bool
 function i_save_db_config(string $dbName): void
 {
     i_ensure_dirs();
-    file_put_contents(INSTALL_DB_CONFIG_FILE, "<?php\nreturn ['db_file' => " . var_export($dbName, true) . "];\n", LOCK_EX);
+    i_write_php_file(INSTALL_DB_CONFIG_FILE, ['db_file' => $dbName]);
 }
 
 function i_db(): PDO
@@ -315,7 +359,7 @@ function i_write_settings_cache(PDO $db): void
     foreach ($db->query('SELECT name, value FROM settings') as $row) {
         $settings[(string)$row['name']] = (string)$row['value'];
     }
-    file_put_contents(INSTALL_SETTINGS_CACHE_FILE, "<?php\nreturn " . var_export($settings, true) . ";\n", LOCK_EX);
+    i_write_php_file(INSTALL_SETTINGS_CACHE_FILE, $settings);
 }
 
 function i_hello_world_body(): string
@@ -501,6 +545,7 @@ function i_render_form(array $form, array $errors = []): void
           <?php endif; ?>
 
           <form class="form-stack" method="post">
+            <input type="hidden" name="csrf_token" value="<?= i_h(i_csrf_token()) ?>">
             <input type="hidden" name="lang" value="<?= i_h(i_locale()) ?>">
             <div class="field">
               <label for="site_name"><?= i_h(i_t('site_name')) ?></label>
@@ -519,11 +564,11 @@ function i_render_form(array $form, array $errors = []): void
 
             <div class="field">
               <label for="admin_password"><?= i_h(i_t('admin_password')) ?></label>
-              <input id="admin_password" name="admin_password" type="password" autocomplete="new-password" required>
+              <input id="admin_password" name="admin_password" type="password" minlength="8" maxlength="72" autocomplete="new-password" required>
             </div>
             <div class="field">
               <label for="admin_password2"><?= i_h(i_t('confirm_password')) ?></label>
-              <input id="admin_password2" name="admin_password2" type="password" autocomplete="new-password" required>
+              <input id="admin_password2" name="admin_password2" type="password" minlength="8" maxlength="72" autocomplete="new-password" required>
             </div>
 
             <div class="action-row">
@@ -632,6 +677,9 @@ $form = [
 $password = (string)($_POST['admin_password'] ?? '');
 $password2 = (string)($_POST['admin_password2'] ?? '');
 $errors = [];
+if (!hash_equals(i_csrf_token(), (string)($_POST['csrf_token'] ?? ''))) {
+    $errors[] = i_t('error_csrf');
+}
 $environmentChecks = i_environment_checks();
 if (!i_environment_ready($environmentChecks)) {
     $errors[] = i_t('error_environment');
@@ -649,8 +697,13 @@ if ($form['admin_email'] === '' || strlen($form['admin_email']) > 160 || !filter
     $errors[] = i_t('error_admin_email');
 }
 
+$passwordChars = function_exists('mb_strlen') ? mb_strlen($password, 'UTF-8') : strlen($password);
 if ($password === '') {
     $errors[] = i_t('error_password');
+} elseif ($passwordChars < 8) {
+    $errors[] = i_t('error_password_short');
+} elseif (strlen($password) > 72) {
+    $errors[] = i_t('error_password_long');
 }
 
 if ($password !== $password2) {
@@ -661,243 +714,205 @@ if ($errors) {
     i_render_form($form, $errors);
 }
 
-$db = i_db();
-$db->exec(
-    'CREATE TABLE IF NOT EXISTS settings(
-        name TEXT PRIMARY KEY,
-        value TEXT NOT NULL DEFAULT \'\'
-    )'
-);
-$db->exec(
-    'CREATE TABLE IF NOT EXISTS ai_settings(
-        name TEXT PRIMARY KEY,
-        value TEXT NOT NULL DEFAULT \'\'
-    )'
-);
-$db->exec(
-    'CREATE TABLE IF NOT EXISTS mail_settings(
-        name TEXT PRIMARY KEY,
-        value TEXT NOT NULL DEFAULT \'\'
-    )'
-);
-$db->exec(
-    'CREATE TABLE IF NOT EXISTS s3_settings(
-        name TEXT PRIMARY KEY,
-        value TEXT NOT NULL DEFAULT \'\'
-    )'
-);
-$db->exec(
-    'CREATE TABLE IF NOT EXISTS users(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        username TEXT NOT NULL UNIQUE,
-        password_hash TEXT NOT NULL,
-        nickname TEXT NOT NULL DEFAULT \'\',
-        email TEXT NOT NULL DEFAULT \'\',
-        avatar_url TEXT NOT NULL DEFAULT \'\',
-        website_url TEXT NOT NULL DEFAULT \'\',
-        github_url TEXT NOT NULL DEFAULT \'\',
-        qq_url TEXT NOT NULL DEFAULT \'\',
-        wechat_url TEXT NOT NULL DEFAULT \'\',
-        weibo_url TEXT NOT NULL DEFAULT \'\',
-        x_url TEXT NOT NULL DEFAULT \'\',
-        telegram_url TEXT NOT NULL DEFAULT \'\',
-        mastodon_url TEXT NOT NULL DEFAULT \'\',
-        bilibili_url TEXT NOT NULL DEFAULT \'\',
-        instagram_url TEXT NOT NULL DEFAULT \'\',
-        tiktok_url TEXT NOT NULL DEFAULT \'\',
-        signature TEXT NOT NULL DEFAULT \'\',
-        created_at INTEGER NOT NULL
-    )'
-);
-$db->exec(
-    'CREATE TABLE IF NOT EXISTS posts(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        author_id INTEGER,
-        category_id INTEGER,
-        slug TEXT NOT NULL UNIQUE,
-        title TEXT NOT NULL,
-        excerpt TEXT NOT NULL DEFAULT \'\',
-        content TEXT NOT NULL,
-        content_password_hash TEXT NOT NULL DEFAULT \'\',
-        kind TEXT NOT NULL DEFAULT \'post\',
-        post_format TEXT NOT NULL DEFAULT \'text\',
-        tags TEXT NOT NULL DEFAULT \'[]\',
-        views INTEGER NOT NULL DEFAULT 0,
-        is_pinned INTEGER NOT NULL DEFAULT 0,
-        allow_comments INTEGER NOT NULL DEFAULT 0,
-        status TEXT NOT NULL DEFAULT \'draft\',
-        published_at INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-    )'
-);
-$db->exec(
-    'CREATE TABLE IF NOT EXISTS categories(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        slug TEXT NOT NULL UNIQUE,
-        description TEXT NOT NULL DEFAULT \'\',
-        sort_order INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-    )'
-);
-$db->exec(
-    'CREATE TABLE IF NOT EXISTS comments(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        post_id INTEGER NOT NULL,
-        user_id INTEGER,
-        parent_id INTEGER,
-        reply_to_name TEXT NOT NULL DEFAULT \'\',
-        author_name TEXT NOT NULL,
-        author_email TEXT NOT NULL,
-        author_url TEXT NOT NULL DEFAULT \'\',
-        content TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT \'pending\',
-        is_read INTEGER NOT NULL DEFAULT 0,
-        ip_hash TEXT NOT NULL DEFAULT \'\',
-        ip_address TEXT NOT NULL DEFAULT \'\',
-        user_agent TEXT NOT NULL DEFAULT \'\',
-        reply_notified_at INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE,
-        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL,
-        FOREIGN KEY(parent_id) REFERENCES comments(id) ON DELETE SET NULL
-    )'
-);
-$db->exec(
-    'CREATE TABLE IF NOT EXISTS post_views(
-        post_id INTEGER NOT NULL,
-        ip_hash TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        PRIMARY KEY(post_id, ip_hash),
-        FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE
-    ) WITHOUT ROWID'
-);
-$db->exec(
-    'CREATE TABLE IF NOT EXISTS post_likes(
-        post_id INTEGER NOT NULL,
-        ip_hash TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        PRIMARY KEY(post_id, ip_hash),
-        FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE
-    ) WITHOUT ROWID'
-);
-$db->exec(
-    'CREATE TABLE IF NOT EXISTS media(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        original_name TEXT NOT NULL,
-        title TEXT NOT NULL DEFAULT \'\',
-        alt_text TEXT NOT NULL DEFAULT \'\',
-        caption TEXT NOT NULL DEFAULT \'\',
-        url TEXT NOT NULL,
-        storage_driver TEXT NOT NULL DEFAULT \'local\',
-        storage_key TEXT NOT NULL DEFAULT \'\',
-        local_path TEXT NOT NULL DEFAULT \'\',
-        mime_type TEXT NOT NULL,
-        file_size INTEGER NOT NULL DEFAULT 0,
-        is_image INTEGER NOT NULL DEFAULT 0,
-        width INTEGER NOT NULL DEFAULT 0,
-        height INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-    )'
-);
-$db->exec('CREATE INDEX IF NOT EXISTS idx_posts_published_pinned ON posts(kind, status, is_pinned DESC, published_at DESC, id DESC)');
-$db->exec('CREATE INDEX IF NOT EXISTS idx_posts_category ON posts(category_id, kind, status, published_at DESC)');
-$db->exec('CREATE INDEX IF NOT EXISTS idx_categories_sort ON categories(sort_order ASC, id DESC)');
-$db->exec('CREATE INDEX IF NOT EXISTS idx_comments_post_public ON comments(post_id, status, created_at, id)');
-$db->exec('CREATE INDEX IF NOT EXISTS idx_comments_moderation ON comments(status, created_at DESC, id DESC)');
-$db->exec('CREATE INDEX IF NOT EXISTS idx_comments_unread ON comments(is_read, created_at DESC, id DESC)');
-$db->exec('CREATE INDEX IF NOT EXISTS idx_comments_ip_recent ON comments(ip_hash, created_at DESC)');
-$db->exec('CREATE INDEX IF NOT EXISTS idx_comments_parent ON comments(parent_id, created_at, id)');
-$db->exec('CREATE INDEX IF NOT EXISTS idx_comments_user_recent ON comments(user_id, created_at DESC)');
-$db->exec("CREATE INDEX IF NOT EXISTS idx_comments_visitor_email_approval ON comments(author_email COLLATE NOCASE, status) WHERE user_id IS NULL");
-$db->exec('CREATE INDEX IF NOT EXISTS idx_media_created ON media(created_at DESC, id DESC)');
-$db->exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_media_local_path ON media(local_path) WHERE local_path <> ''");
-foreach ([
-    "CREATE TABLE IF NOT EXISTS post_tags(
-        post_id INTEGER NOT NULL,
-        label TEXT NOT NULL,
-        position INTEGER NOT NULL,
-        PRIMARY KEY(post_id, label)
-    ) WITHOUT ROWID",
-    "CREATE INDEX IF NOT EXISTS idx_post_tags_label ON post_tags(label, post_id)",
-    "CREATE TABLE IF NOT EXISTS post_tag_queue(post_id INTEGER PRIMARY KEY)",
-    "CREATE TRIGGER IF NOT EXISTS post_tag_queue_insert AFTER INSERT ON posts BEGIN
-        INSERT OR IGNORE INTO post_tag_queue(post_id) VALUES(new.id);
-    END",
-    "CREATE TRIGGER IF NOT EXISTS post_tag_queue_update AFTER UPDATE OF tags ON posts WHEN new.tags IS NOT old.tags BEGIN
-        INSERT OR IGNORE INTO post_tag_queue(post_id) VALUES(new.id);
-    END",
-    "CREATE TRIGGER IF NOT EXISTS post_tag_queue_delete AFTER DELETE ON posts BEGIN
-        DELETE FROM post_tags WHERE post_id = old.id;
-        DELETE FROM post_tag_queue WHERE post_id = old.id;
-    END",
-] as $sql) { $db->exec($sql); }
-
-$now = time();
-$settings = i_default_settings();
-$settings['site_name'] = $form['site_name'];
-$settings['site_url'] = i_request_site_url();
-$settings['site_description'] = $settings['site_tagline'];
-$settings['database_schema_version'] = (string)INSTALL_DATABASE_SCHEMA_VERSION;
-
-$statement = $db->prepare('INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)');
-foreach ($settings as $name => $value) {
-    $statement->execute([$name, $value]);
+$installLockHandle = @fopen(INSTALL_DATA_DIR . '/.install.lock', 'c');
+if ($installLockHandle === false || !flock($installLockHandle, LOCK_EX)) {
+    if (is_resource($installLockHandle)) { fclose($installLockHandle); }
+    i_render_form($form, [i_t('error_install_lock')]);
 }
 
-$db->prepare('INSERT INTO users(username, password_hash, nickname, email, avatar_url, website_url, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)')
-    ->execute([$form['admin_username'], password_hash($password, PASSWORD_DEFAULT), 'Admin', $form['admin_email'], '', '', $now]);
-$defaultAuthorId = (int)$db->lastInsertId();
+try {
+    if (i_is_installed()) {
+        i_render_locked();
+    }
 
-$db->prepare('INSERT INTO categories(name, slug, description, sort_order, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?)')
-    ->execute(i_locale() === 'en'
-        ? ['General', 'default', 'The default post category created during installation.', 0, $now, $now]
-        : ['默认分类', 'default', '安装时自动创建的默认文章分类。', 0, $now, $now]);
-$defaultCategoryId = (int)$db->lastInsertId();
+    $db = i_db();
+    $db->exec('BEGIN IMMEDIATE');
+    foreach ([
+        "CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS ai_settings(name TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS mail_settings(name TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS s3_settings(name TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS users(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            nickname TEXT NOT NULL DEFAULT '',
+            email TEXT NOT NULL DEFAULT '',
+            avatar_url TEXT NOT NULL DEFAULT '',
+            website_url TEXT NOT NULL DEFAULT '',
+            github_url TEXT NOT NULL DEFAULT '',
+            qq_url TEXT NOT NULL DEFAULT '',
+            wechat_url TEXT NOT NULL DEFAULT '',
+            weibo_url TEXT NOT NULL DEFAULT '',
+            x_url TEXT NOT NULL DEFAULT '',
+            telegram_url TEXT NOT NULL DEFAULT '',
+            mastodon_url TEXT NOT NULL DEFAULT '',
+            bilibili_url TEXT NOT NULL DEFAULT '',
+            instagram_url TEXT NOT NULL DEFAULT '',
+            tiktok_url TEXT NOT NULL DEFAULT '',
+            signature TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS posts(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            author_id INTEGER,
+            category_id INTEGER,
+            slug TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            excerpt TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL,
+            content_password_hash TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'post',
+            post_format TEXT NOT NULL DEFAULT 'text',
+            tags TEXT NOT NULL DEFAULT '[]',
+            views INTEGER NOT NULL DEFAULT 0,
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            allow_comments INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'draft',
+            published_at INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS categories(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            slug TEXT NOT NULL UNIQUE,
+            description TEXT NOT NULL DEFAULT '',
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS comments(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            post_id INTEGER NOT NULL,
+            user_id INTEGER,
+            parent_id INTEGER,
+            reply_to_name TEXT NOT NULL DEFAULT '',
+            author_name TEXT NOT NULL,
+            author_email TEXT NOT NULL,
+            author_url TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            is_read INTEGER NOT NULL DEFAULT 0,
+            ip_hash TEXT NOT NULL DEFAULT '',
+            ip_address TEXT NOT NULL DEFAULT '',
+            user_agent TEXT NOT NULL DEFAULT '',
+            reply_notified_at INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE,
+            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL,
+            FOREIGN KEY(parent_id) REFERENCES comments(id) ON DELETE SET NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS post_views(
+            post_id INTEGER NOT NULL,
+            ip_hash TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(post_id, ip_hash),
+            FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE
+        ) WITHOUT ROWID",
+        "CREATE TABLE IF NOT EXISTS post_likes(
+            post_id INTEGER NOT NULL,
+            ip_hash TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(post_id, ip_hash),
+            FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE
+        ) WITHOUT ROWID",
+        "CREATE TABLE IF NOT EXISTS media(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            original_name TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            alt_text TEXT NOT NULL DEFAULT '',
+            caption TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL,
+            storage_driver TEXT NOT NULL DEFAULT 'local',
+            storage_key TEXT NOT NULL DEFAULT '',
+            local_path TEXT NOT NULL DEFAULT '',
+            mime_type TEXT NOT NULL,
+            file_size INTEGER NOT NULL DEFAULT 0,
+            is_image INTEGER NOT NULL DEFAULT 0,
+            width INTEGER NOT NULL DEFAULT 0,
+            height INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )",
+        'CREATE INDEX IF NOT EXISTS idx_posts_published_pinned ON posts(kind, status, is_pinned DESC, published_at DESC, id DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_posts_category ON posts(category_id, kind, status, published_at DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_categories_sort ON categories(sort_order ASC, id DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_comments_post_public ON comments(post_id, status, created_at, id)',
+        'CREATE INDEX IF NOT EXISTS idx_comments_moderation ON comments(status, created_at DESC, id DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_comments_unread ON comments(is_read, created_at DESC, id DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_comments_ip_recent ON comments(ip_hash, created_at DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_comments_parent ON comments(parent_id, created_at, id)',
+        'CREATE INDEX IF NOT EXISTS idx_comments_user_recent ON comments(user_id, created_at DESC)',
+        "CREATE INDEX IF NOT EXISTS idx_comments_visitor_email_approval ON comments(author_email COLLATE NOCASE, status) WHERE user_id IS NULL",
+        'CREATE INDEX IF NOT EXISTS idx_media_created ON media(created_at DESC, id DESC)',
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_media_local_path ON media(local_path) WHERE local_path <> ''",
+        "CREATE TABLE IF NOT EXISTS post_tags(
+            post_id INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            PRIMARY KEY(post_id, label)
+        ) WITHOUT ROWID",
+        'CREATE INDEX IF NOT EXISTS idx_post_tags_label ON post_tags(label, post_id)',
+        'CREATE TABLE IF NOT EXISTS post_tag_queue(post_id INTEGER PRIMARY KEY)',
+        'CREATE TRIGGER IF NOT EXISTS post_tag_queue_insert AFTER INSERT ON posts BEGIN
+            INSERT OR IGNORE INTO post_tag_queue(post_id) VALUES(new.id);
+        END',
+        'CREATE TRIGGER IF NOT EXISTS post_tag_queue_update AFTER UPDATE OF tags ON posts WHEN new.tags IS NOT old.tags BEGIN
+            INSERT OR IGNORE INTO post_tag_queue(post_id) VALUES(new.id);
+        END',
+        'CREATE TRIGGER IF NOT EXISTS post_tag_queue_delete AFTER DELETE ON posts BEGIN
+            DELETE FROM post_tags WHERE post_id = old.id;
+            DELETE FROM post_tag_queue WHERE post_id = old.id;
+        END',
+    ] as $sql) {
+        $db->exec($sql);
+    }
 
-$helloWorldBody = i_hello_world_body();
+    $now = time();
+    $settings = i_default_settings();
+    $settings['site_name'] = $form['site_name'];
+    $settings['site_url'] = i_request_site_url();
+    $settings['site_description'] = $settings['site_tagline'];
+    $settings['database_schema_version'] = (string)INSTALL_DATABASE_SCHEMA_VERSION;
 
-$db->prepare(
-    'INSERT INTO posts(author_id, kind, category_id, slug, title, tags, excerpt, content, status, published_at, created_at, updated_at)
-     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-)->execute([
-    $defaultAuthorId,
-    'post',
-    $defaultCategoryId,
-    'hello-world',
-    'Hello World',
-    '[]',
-    i_plain_excerpt($helloWorldBody),
-    $helloWorldBody,
-    'published',
-    $now,
-    $now,
-    $now,
-]);
+    $statement = $db->prepare('INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)');
+    foreach ($settings as $name => $value) {
+        $statement->execute([$name, $value]);
+    }
 
-$db->prepare(
-    'INSERT INTO posts(author_id, kind, category_id, slug, title, tags, excerpt, content, status, published_at, created_at, updated_at)
-     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-)->execute([
-    $defaultAuthorId,
-    'page',
-    null,
-    'about',
-    i_locale() === 'en' ? 'About' : '关于',
-    '[]',
-    i_locale() === 'en' ? 'About page' : '关于页面',
-    i_about_body($form['site_name']),
-    'published',
-    $now,
-    $now,
-    $now,
-]);
+    $db->prepare('INSERT INTO users(username, password_hash, nickname, email, avatar_url, website_url, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)')
+        ->execute([$form['admin_username'], password_hash($password, PASSWORD_DEFAULT), 'Admin', $form['admin_email'], '', '', $now]);
+    $defaultAuthorId = (int)$db->lastInsertId();
 
-i_write_settings_cache($db);
-file_put_contents(INSTALL_LOCK_FILE, (string)$now, LOCK_EX);
+    $db->prepare('INSERT INTO categories(name, slug, description, sort_order, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?)')
+        ->execute(i_locale() === 'en'
+            ? ['General', 'default', 'The default post category created during installation.', 0, $now, $now]
+            : ['默认分类', 'default', '安装时自动创建的默认文章分类。', 0, $now, $now]);
+    $defaultCategoryId = (int)$db->lastInsertId();
+
+    $helloWorldBody = i_hello_world_body();
+    $insertPost = $db->prepare(
+        'INSERT INTO posts(author_id, kind, category_id, slug, title, tags, excerpt, content, status, published_at, created_at, updated_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    );
+    $insertPost->execute([$defaultAuthorId, 'post', $defaultCategoryId, 'hello-world', 'Hello World', '[]', i_plain_excerpt($helloWorldBody), $helloWorldBody, 'published', $now, $now, $now]);
+    $insertPost->execute([$defaultAuthorId, 'page', null, 'about', i_locale() === 'en' ? 'About' : '关于', '[]', i_locale() === 'en' ? 'About page' : '关于页面', i_about_body($form['site_name']), 'published', $now, $now, $now]);
+
+    $db->exec('COMMIT');
+    i_write_settings_cache($db);
+    file_put_contents(INSTALL_LOCK_FILE, (string)$now, LOCK_EX);
+    unset($_SESSION['install_csrf_token']);
+} catch (Throwable $exception) {
+    if (isset($db) && $db instanceof PDO && $db->inTransaction()) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable) {}
+    }
+    throw $exception;
+} finally {
+    flock($installLockHandle, LOCK_UN);
+    fclose($installLockHandle);
+    @unlink(INSTALL_DATA_DIR . '/.install.lock');
+}
 
 i_render_success($form['site_name'], $form['admin_username'], basename(i_db_file()));

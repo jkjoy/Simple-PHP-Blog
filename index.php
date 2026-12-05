@@ -23,7 +23,7 @@ session_set_cookie_params([
 ]);
 session_start();
 
-const APP_VERSION = 'v1.14.37';
+const APP_VERSION = 'v1.14.38';
 const DATABASE_SCHEMA_VERSION = 2;
 const DATABASE_MAINTENANCE_VERSION = 2;
 const DATA_DIR = __DIR__ . '/data';
@@ -86,7 +86,7 @@ function ensure_runtime_dirs(): void
 
 function redirect_to(string $url, int $status = 302): void
 {
-    header('Location: ' . $url, true, $status);
+    header('Location: ' . str_replace(["\r", "\n"], '', $url), true, $status);
     exit;
 }
 
@@ -187,7 +187,8 @@ function import_legacy_local_media(PDO $pdo): void
                 continue;
             }
             $relativePath = substr($normalized, strlen($uploadsRoot));
-            if ($relativePath === '' || str_starts_with(basename($relativePath), '.')) {
+            if ($relativePath === '' || preg_match('#(?:^|/)\.#', $relativePath)
+                || preg_match('/\.(?:php[0-9]*|phtml|phar|cgi|pl|py|rb|asp|aspx|jsp)(?:[./]|$)/i', $relativePath)) {
                 continue;
             }
             $imageInfo = @getimagesize($realPath);
@@ -433,73 +434,59 @@ function migrate_legacy_schema(PDO $pdo): void
 
     ensure_comment_columns($pdo);
 
-    if (!isset($columns['author_id'])) {
-        $pdo->exec("ALTER TABLE posts ADD COLUMN author_id INTEGER");
-    }
-
-    if (!isset($columns['category_id'])) {
-        $pdo->exec("ALTER TABLE posts ADD COLUMN category_id INTEGER");
-    }
-
-    if (!isset($columns['kind'])) {
-        $pdo->exec("ALTER TABLE posts ADD COLUMN kind TEXT NOT NULL DEFAULT 'post'");
-    }
-
-    if (!isset($columns['post_format'])) {
-        $pdo->exec("ALTER TABLE posts ADD COLUMN post_format TEXT NOT NULL DEFAULT 'text'");
-        $selectPosts = $pdo->query("SELECT id, content FROM posts WHERE kind = 'post'");
-        $markImagePost = $pdo->prepare("UPDATE posts SET post_format = 'image' WHERE id = ?");
-        foreach ($selectPosts->fetchAll() as $post) {
-            if (content_contains_image((string)$post['content'])) {
-                $markImagePost->execute([(int)$post['id']]);
+    foreach ([
+        'author_id' => 'INTEGER',
+        'category_id' => 'INTEGER',
+        'kind' => "TEXT NOT NULL DEFAULT 'post'",
+        'post_format' => "TEXT NOT NULL DEFAULT 'text'",
+        'tags' => "TEXT NOT NULL DEFAULT '[]'",
+        'views' => 'INTEGER NOT NULL DEFAULT 0',
+        'is_pinned' => 'INTEGER NOT NULL DEFAULT 0',
+        'allow_comments' => 'INTEGER NOT NULL DEFAULT 0',
+        'content_password_hash' => "TEXT NOT NULL DEFAULT ''",
+    ] as $column => $definition) {
+        if (isset($columns[$column])) { continue; }
+        $pdo->exec("ALTER TABLE posts ADD COLUMN {$column} {$definition}");
+        if ($column === 'post_format') {
+            $markImagePost = $pdo->prepare("UPDATE posts SET post_format = 'image' WHERE id = ?");
+            foreach ($pdo->query("SELECT id, content FROM posts WHERE kind = 'post'")->fetchAll() as $post) {
+                if (content_contains_image((string)$post['content'])) {
+                    $markImagePost->execute([(int)$post['id']]);
+                }
             }
         }
     }
 
-    if (!isset($columns['tags'])) {
-        $pdo->exec("ALTER TABLE posts ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'");
-    }
+    foreach ([
+        "UPDATE posts SET kind = 'post' WHERE kind IS NULL OR trim(kind) = ''",
+        "UPDATE posts SET post_format = 'text' WHERE (kind = 'page' AND post_format <> 'text') OR post_format NOT IN ('text', 'image') OR post_format IS NULL",
+        "UPDATE posts SET tags = '[]' WHERE tags IS NULL OR trim(tags) = ''",
+        'UPDATE posts SET views = 0 WHERE views IS NULL',
+        'UPDATE posts SET is_pinned = 0 WHERE is_pinned IS NULL',
+        'UPDATE posts SET allow_comments = 0 WHERE allow_comments IS NULL',
+        "UPDATE posts SET content_password_hash = '' WHERE content_password_hash IS NULL",
+    ] as $sql) { $pdo->exec($sql); }
 
-    if (!isset($columns['views'])) {
-        $pdo->exec("ALTER TABLE posts ADD COLUMN views INTEGER NOT NULL DEFAULT 0");
-    }
-    if (!isset($columns['is_pinned'])) {
-        $pdo->exec("ALTER TABLE posts ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0");
-    }
-
-    if (!isset($columns['allow_comments'])) {
-        $pdo->exec("ALTER TABLE posts ADD COLUMN allow_comments INTEGER NOT NULL DEFAULT 0");
-    }
-
-    if (!isset($columns['content_password_hash'])) {
-        $pdo->exec("ALTER TABLE posts ADD COLUMN content_password_hash TEXT NOT NULL DEFAULT ''");
-    }
-
-    $pdo->exec("UPDATE posts SET kind = 'post' WHERE kind IS NULL OR trim(kind) = ''");
-    $pdo->exec("UPDATE posts SET post_format = 'text' WHERE (kind = 'page' AND post_format <> 'text') OR post_format NOT IN ('text', 'image') OR post_format IS NULL");
-    $pdo->exec("UPDATE posts SET tags = '[]' WHERE tags IS NULL OR trim(tags) = ''");
-    $pdo->exec("UPDATE posts SET views = 0 WHERE views IS NULL");
-    $pdo->exec("UPDATE posts SET is_pinned = 0 WHERE is_pinned IS NULL");
-    $pdo->exec("UPDATE posts SET allow_comments = 0 WHERE allow_comments IS NULL");
-    $pdo->exec("UPDATE posts SET content_password_hash = '' WHERE content_password_hash IS NULL");
     $defaultAuthorId = (int)($pdo->query('SELECT id FROM users ORDER BY id ASC LIMIT 1')->fetchColumn() ?: 0);
     if ($defaultAuthorId > 0) {
         $pdo->prepare('UPDATE posts SET author_id = ? WHERE author_id IS NULL OR author_id NOT IN (SELECT id FROM users)')->execute([$defaultAuthorId]);
     }
-    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_posts_public_pinned ON posts(kind, status, is_pinned DESC, published_at DESC, id DESC)');
-    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_posts_kind_updated ON posts(kind, updated_at DESC, id DESC)');
-    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_posts_category ON posts(category_id, kind, status, published_at DESC)');
-    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_categories_sort ON categories(sort_order ASC, id DESC)');
-    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_links_sort ON links(sort_order ASC, id DESC)');
-    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_comments_post_public ON comments(post_id, status, created_at, id)');
-    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_comments_moderation ON comments(status, created_at DESC, id DESC)');
-    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_comments_unread ON comments(is_read, created_at DESC, id DESC)');
-    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_comments_ip_recent ON comments(ip_hash, created_at DESC)');
-    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_comments_parent ON comments(parent_id, created_at, id)');
-    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_comments_user_recent ON comments(user_id, created_at DESC)');
-    $pdo->exec("CREATE INDEX IF NOT EXISTS idx_comments_visitor_email_approval ON comments(author_email COLLATE NOCASE, status) WHERE user_id IS NULL");
-    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_media_created ON media(created_at DESC, id DESC)');
-    $pdo->exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_media_local_path ON media(local_path) WHERE local_path <> ''");
+    foreach ([
+        'CREATE INDEX IF NOT EXISTS idx_posts_public_pinned ON posts(kind, status, is_pinned DESC, published_at DESC, id DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_posts_kind_updated ON posts(kind, updated_at DESC, id DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_posts_category ON posts(category_id, kind, status, published_at DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_categories_sort ON categories(sort_order ASC, id DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_links_sort ON links(sort_order ASC, id DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_comments_post_public ON comments(post_id, status, created_at, id)',
+        'CREATE INDEX IF NOT EXISTS idx_comments_moderation ON comments(status, created_at DESC, id DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_comments_unread ON comments(is_read, created_at DESC, id DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_comments_ip_recent ON comments(ip_hash, created_at DESC)',
+        'CREATE INDEX IF NOT EXISTS idx_comments_parent ON comments(parent_id, created_at, id)',
+        'CREATE INDEX IF NOT EXISTS idx_comments_user_recent ON comments(user_id, created_at DESC)',
+        "CREATE INDEX IF NOT EXISTS idx_comments_visitor_email_approval ON comments(author_email COLLATE NOCASE, status) WHERE user_id IS NULL",
+        'CREATE INDEX IF NOT EXISTS idx_media_created ON media(created_at DESC, id DESC)',
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_media_local_path ON media(local_path) WHERE local_path <> ''",
+    ] as $sql) { $pdo->exec($sql); }
 
     // posts.tags stays the source of truth. Triggers queue every changed post, so writers that bypass save_post() stay indexed.
     $tagIndexExists = (bool)$pdo->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'post_tags'")->fetchColumn();
@@ -646,7 +633,12 @@ function settings_cache(bool $refresh = false): array
         }
 
         ensure_runtime_dirs();
-        file_put_contents(SETTINGS_CACHE_FILE, "<?php\nreturn " . var_export($settings, true) . ";\n", LOCK_EX);
+        $code = "<?php\nreturn " . var_export($settings, true) . ";\n";
+        $tmp = CACHE_DIR . '/.settings.' . bin2hex(random_bytes(4)) . '.tmp';
+        if (@file_put_contents($tmp, $code, LOCK_EX) === false || !@rename($tmp, SETTINGS_CACHE_FILE)) {
+            @unlink($tmp);
+            file_put_contents(SETTINGS_CACHE_FILE, $code, LOCK_EX);
+        }
         if (function_exists('opcache_invalidate')) { opcache_invalidate(SETTINGS_CACHE_FILE, true); }
     } catch (Throwable) {
     }
@@ -1173,7 +1165,7 @@ function plugin_asset_url(string $slug, string $path): string
     }
     $path = trim(str_replace('\\', '/', $path), '/');
     $segments = $path === '' ? [] : explode('/', $path);
-    if (!$segments || array_filter($segments, static fn(string $segment): bool => $segment === '' || $segment === '.' || $segment === '..')) {
+    if (!$segments || array_filter($segments, static fn(string $segment): bool => $segment === '' || str_starts_with($segment, '.'))) {
         return '';
     }
     if (preg_match('/\.(?:php|json|md)$/i', (string)end($segments))) {
@@ -1373,6 +1365,9 @@ function github_update_info(bool $refresh = false): array
             curl_setopt_array($curl, array_replace([
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_MAXREDIRS => 5,
+                CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+                CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
                 CURLOPT_CONNECTTIMEOUT => 10,
                 CURLOPT_TIMEOUT => 20,
                 CURLOPT_USERAGENT => 'Simple-PHP-Blog/' . APP_VERSION,
@@ -1387,8 +1382,13 @@ function github_update_info(bool $refresh = false): array
                 $result['error'] = $curlError !== '' ? $curlError : sblog_t('GitHub 暂时无法访问。');
             } else {
                 $latest = is_string($release['tag_name'] ?? null) ? trim($release['tag_name']) : '';
-                $download = is_string($release['zipball_url'] ?? null) ? $release['zipball_url'] : '';
-                if ($latest === '' || !filter_var($download, FILTER_VALIDATE_URL)) {
+                $download = is_string($release['zipball_url'] ?? null) ? trim($release['zipball_url']) : '';
+                $downloadParts = parse_url($download);
+                $downloadTrusted = filter_var($download, FILTER_VALIDATE_URL) && is_array($downloadParts)
+                    && !isset($downloadParts['user']) && !isset($downloadParts['pass'])
+                    && strtolower((string)($downloadParts['scheme'] ?? '')) === 'https'
+                    && strtolower((string)($downloadParts['host'] ?? '')) === 'api.github.com';
+                if ($latest === '' || !$downloadTrusted) {
                     $result['error'] = sblog_t('GitHub 发布信息无效。');
                 } else {
                     $releaseBody = is_string($release['body'] ?? null) ? $release['body'] : '';
@@ -1423,8 +1423,9 @@ function install_release_files(string $source, string $targetRoot, string $backu
     try {
         foreach ($files as $file) {
             $from = $source . '/' . $file;
-            if (!is_file($from)) { continue; }
+            if (!is_file($from) || is_link($from)) { continue; }
             $target = $targetRoot . '/' . $file;
+            if (is_link($target)) { throw new RuntimeException(sblog_t('更新目标不是文件：{file}', ['file' => $file])); }
             $targetDirectory = dirname($target);
             if (!is_dir($targetDirectory)) {
                 if (!mkdir($targetDirectory, 0755, true) && !is_dir($targetDirectory)) { throw new RuntimeException(sblog_t('无法创建目录 {file}', ['file' => $file])); }
@@ -1465,7 +1466,13 @@ function install_release_files(string $source, string $targetRoot, string $backu
 
 function install_github_update(array $update): string
 {
-    if (empty($update['available']) || !filter_var((string)($update['download_url'] ?? ''), FILTER_VALIDATE_URL)) { throw new RuntimeException(sblog_t('当前没有可安装的更新。')); }
+    $downloadUrl = trim((string)($update['download_url'] ?? ''));
+    $parts = parse_url($downloadUrl);
+    $trustedDownload = filter_var($downloadUrl, FILTER_VALIDATE_URL) && is_array($parts)
+        && !isset($parts['user']) && !isset($parts['pass'])
+        && strtolower((string)($parts['scheme'] ?? '')) === 'https'
+        && strtolower((string)($parts['host'] ?? '')) === 'api.github.com';
+    if (empty($update['available']) || !$trustedDownload) { throw new RuntimeException(sblog_t('当前没有可安装的更新。')); }
     if (!class_exists('ZipArchive')) { throw new RuntimeException(sblog_t('服务器未启用 ZipArchive，无法解压更新包。')); }
     ensure_runtime_dirs();
     $lock = fopen(CACHE_DIR . '/extension-install.lock', 'c');
@@ -1476,30 +1483,23 @@ function install_github_update(array $update): string
     $workDir = CACHE_DIR . '/update-' . bin2hex(random_bytes(6));
     $zipFile = $workDir . '/release.zip';
     try {
-        if (!mkdir($workDir, 0755, true) && !is_dir($workDir)) { throw new RuntimeException(sblog_t('无法创建更新临时目录。')); }
-        $handle = fopen($zipFile, 'wb');
-        if ($handle === false) { throw new RuntimeException(sblog_t('无法创建更新包。')); }
-        $curl = curl_init((string)$update['download_url']);
-        curl_setopt_array($curl, array_replace([
-            CURLOPT_FILE => $handle,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_CONNECTTIMEOUT => 5,
-            CURLOPT_TIMEOUT => 60,
-            CURLOPT_USERAGENT => 'Simple-PHP-Blog/' . APP_VERSION,
-        ], curl_trust_options()));
-        $ok = curl_exec($curl);
-        $status = (int)curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
-        $error = curl_error($curl);
-        curl_close($curl);
-        fclose($handle);
-        if (!$ok || $status !== 200) { throw new RuntimeException(sblog_t('更新包下载失败：{error}', ['error' => $error ?: 'HTTP ' . $status])); }
+        if (!mkdir($workDir, 0700, true) && !is_dir($workDir)) { throw new RuntimeException(sblog_t('无法创建更新临时目录。')); }
+        extension_remote_download($downloadUrl, $zipFile, EXTENSION_PACKAGE_MAX_BYTES, 60);
         $zip = new ZipArchive();
-        if ($zip->open($zipFile) !== true || !$zip->extractTo($workDir . '/source')) { throw new RuntimeException(sblog_t('更新包无法解压。')); }
-        $zip->close();
+        if ($zip->open($zipFile) !== true) { throw new RuntimeException(sblog_t('更新包无法解压。')); }
+        try {
+            validate_extension_zip($zip);
+            if (!mkdir($workDir . '/source', 0700, true) || !$zip->extractTo($workDir . '/source')) {
+                throw new RuntimeException(sblog_t('更新包无法解压。'));
+            }
+        } finally {
+            $zip->close();
+        }
         $roots = glob($workDir . '/source/*', GLOB_ONLYDIR) ?: [];
-        $source = (string)($roots[0] ?? '');
+        if (count($roots) !== 1) { throw new RuntimeException(sblog_t('更新包结构无效。')); }
+        $source = (string)$roots[0];
         $newIndex = $source . '/index.php';
-        if (!is_file($newIndex)) { throw new RuntimeException(sblog_t('更新包结构无效。')); }
+        if (!is_file($newIndex) || is_link($newIndex)) { throw new RuntimeException(sblog_t('更新包结构无效。')); }
         $code = (string)file_get_contents($newIndex);
         if (!preg_match("/const APP_VERSION = '([^']+)'/", $code, $match)) { throw new RuntimeException(sblog_t('更新包版本无效。')); }
         $packageVersion = (string)$match[1];
@@ -1529,9 +1529,7 @@ function install_github_update(array $update): string
         return $packageVersion;
     } finally {
         try {
-            $items = is_dir($workDir) ? new RecursiveIteratorIterator(new RecursiveDirectoryIterator($workDir, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST) : [];
-            foreach ($items as $item) { $item->isDir() ? @rmdir($item->getPathname()) : @unlink($item->getPathname()); }
-            if (is_dir($workDir)) { @rmdir($workDir); }
+            remove_extension_tree($workDir);
         } finally {
             flock($lock, LOCK_UN);
             fclose($lock);
@@ -1562,8 +1560,9 @@ function extension_remote_url_is_safe(string $url): bool
     return $scheme === 'http' && in_array($host, ['localhost', '127.0.0.1', '::1'], true);
 }
 
-function extension_remote_options(int $timeout, string $accept, callable $writer): array
+function extension_remote_options(int $timeout, string $accept, callable $writer, bool $httpsOnly = false): array
 {
+    $protocols = $httpsOnly ? CURLPROTO_HTTPS : (CURLPROTO_HTTP | CURLPROTO_HTTPS);
     $options = [
         CURLOPT_FOLLOWLOCATION => true,
         CURLOPT_MAXREDIRS => 5,
@@ -1572,11 +1571,9 @@ function extension_remote_options(int $timeout, string $accept, callable $writer
         CURLOPT_USERAGENT => 'Simple-PHP-Blog/' . APP_VERSION . ' Extension Store',
         CURLOPT_HTTPHEADER => ['Accept: ' . $accept],
         CURLOPT_WRITEFUNCTION => $writer,
+        CURLOPT_PROTOCOLS => $protocols,
+        CURLOPT_REDIR_PROTOCOLS => $protocols,
     ];
-    if (defined('CURLOPT_PROTOCOLS') && defined('CURLPROTO_HTTP') && defined('CURLPROTO_HTTPS')) {
-        $options[CURLOPT_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
-        $options[CURLOPT_REDIR_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
-    }
     return array_replace($options, curl_trust_options());
 }
 
@@ -1600,7 +1597,8 @@ function extension_remote_get(string $url, int $maxBytes, int $timeout): string
             }
             $body .= $chunk;
             return strlen($chunk);
-        }
+        },
+        str_starts_with(strtolower($url), 'https://')
     ));
     $ok = curl_exec($curl);
     $status = (int)curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
@@ -1631,24 +1629,28 @@ function extension_remote_download(string $url, string $target, int $maxBytes, i
 
     $downloaded = 0;
     $tooLarge = false;
-    $curl = curl_init($url);
-    curl_setopt_array($curl, extension_remote_options($timeout, 'application/zip, application/octet-stream;q=0.9',
-        static function ($handle, string $chunk) use ($file, &$downloaded, &$tooLarge, $maxBytes): int {
-            $length = strlen($chunk);
-            $downloaded += $length;
-            if ($downloaded > $maxBytes) {
-                $tooLarge = true;
-                return 0;
-            }
-            $written = fwrite($file, $chunk);
-            return $written === false ? 0 : $written;
-        }
-    ));
-    $ok = curl_exec($curl);
-    $status = (int)curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
-    $error = curl_error($curl);
-    curl_close($curl);
-    fclose($file);
+    try {
+        $curl = curl_init($url);
+        curl_setopt_array($curl, extension_remote_options($timeout, 'application/zip, application/octet-stream;q=0.9',
+            static function ($handle, string $chunk) use ($file, &$downloaded, &$tooLarge, $maxBytes): int {
+                $length = strlen($chunk);
+                $downloaded += $length;
+                if ($downloaded > $maxBytes) {
+                    $tooLarge = true;
+                    return 0;
+                }
+                $written = fwrite($file, $chunk);
+                return $written === false ? 0 : $written;
+            },
+            str_starts_with(strtolower($url), 'https://')
+        ));
+        $ok = curl_exec($curl);
+        $status = (int)curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+        $error = curl_error($curl);
+        curl_close($curl);
+    } finally {
+        fclose($file);
+    }
 
     if ($tooLarge) {
         throw new RuntimeException(sblog_t('扩展安装包超过 64 MB 安全限制。'));
@@ -2203,6 +2205,7 @@ function json_response(array $payload, int $status = 200): void
     http_response_code($status);
     if (!headers_sent()) {
         header('Content-Language: ' . sblog_i18n_locale());
+        header('X-Content-Type-Options: nosniff');
     }
     header('Content-Type: application/json; charset=UTF-8');
     echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
@@ -2270,8 +2273,8 @@ function handle_media_picker(): void
     $where = [];
     $params = [];
     if ($search !== '') {
-        $where[] = '(title LIKE ? OR original_name LIKE ? OR alt_text LIKE ? OR caption LIKE ?)';
-        $term = '%' . $search . '%';
+        $where[] = "(title LIKE ? ESCAPE '\\' OR original_name LIKE ? ESCAPE '\\' OR alt_text LIKE ? ESCAPE '\\' OR caption LIKE ? ESCAPE '\\')";
+        $term = '%' . strtr($search, ['\\' => '\\\\', '%' => '\\%', '_' => '\\_']) . '%';
         array_push($params, $term, $term, $term, $term);
     }
     if ($type === 'images') {
@@ -2326,6 +2329,9 @@ function media_local_file(string $relativePath): ?string
         return null;
     }
     $candidate = UPLOAD_DIR . '/' . $relativePath;
+    if (is_link($candidate)) {
+        return null;
+    }
     $existingParent = dirname($candidate);
     while (!file_exists($existingParent) && dirname($existingParent) !== $existingParent) {
         $existingParent = dirname($existingParent);
@@ -2334,6 +2340,12 @@ function media_local_file(string $relativePath): ?string
     $rootPrefix = rtrim($uploadsRoot, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
     if ($parent === false || strncasecmp(rtrim($parent, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR, $rootPrefix, strlen($rootPrefix)) !== 0) {
         return null;
+    }
+    if (file_exists($candidate)) {
+        $realCandidate = realpath($candidate);
+        if ($realCandidate === false || strncasecmp($realCandidate, $rootPrefix, strlen($rootPrefix)) !== 0) {
+            return null;
+        }
     }
     return $candidate;
 }
@@ -2368,8 +2380,13 @@ function delete_media_storage(array $media): array
 
 function handle_attachment_upload(): void
 {
-    require_admin();
-    verify_csrf();
+    header('Cache-Control: private, no-store');
+    if (!is_admin()) {
+        json_response(['ok' => false, 'error' => sblog_t('请先登录后台。')], 401);
+    }
+    if (!csrf_is_valid()) {
+        json_response(['ok' => false, 'error' => sblog_t('请求已失效，请刷新页面后重试。')], 422);
+    }
 
     $files = $_FILES['attachments'] ?? null;
     if (!is_array($files) || !isset($files['name'], $files['tmp_name'], $files['error'], $files['size'])) {
@@ -2388,6 +2405,7 @@ function handle_attachment_upload(): void
     $tmpNames = is_array($files['tmp_name']) ? $files['tmp_name'] : [$files['tmp_name']];
     $errors = is_array($files['error']) ? $files['error'] : [$files['error']];
     $sizes = is_array($files['size']) ? $files['size'] : [$files['size']];
+    $finfo = new finfo(FILEINFO_MIME_TYPE);
     $uploaded = [];
     $failed = [];
 
@@ -2412,12 +2430,8 @@ function handle_attachment_upload(): void
             continue;
         }
 
-        $extension = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
-        if ($extension === '') {
-            $extension = 'bin';
-        }
-
-        $mime = (new finfo(FILEINFO_MIME_TYPE))->file($tmpName) ?: 'application/octet-stream';
+        $extension = strtolower(pathinfo($originalName, PATHINFO_EXTENSION)) ?: 'bin';
+        $mime = $finfo->file($tmpName) ?: 'application/octet-stream';
         if (!isset($allowedTypes[$extension]) || !in_array($mime, $allowedTypes[$extension], true)) {
             $failed[] = ['name' => $originalName, 'error' => sblog_t('文件类型不在允许列表中。')];
             continue;
@@ -2452,16 +2466,19 @@ function handle_attachment_upload(): void
             'original_name' => $originalName,
             'local_url' => $localUrl,
         ]);
-        if (!is_array($storage) || empty($storage['ok']) || trim((string)($storage['url'] ?? '')) === '') {
+        $url = is_array($storage) ? safe_link_url(strtr(trim((string)($storage['url'] ?? '')), [' ' => '%20', '(' => '%28', ')' => '%29'])) : '#';
+        if (!is_array($storage) || empty($storage['ok']) || $url === '#') {
             @unlink($target);
             $message = is_array($storage) ? trim((string)($storage['error'] ?? '')) : '';
             $failed[] = ['name' => $originalName, 'error' => $message !== '' ? $message : sblog_t('附件存储插件处理失败。')];
             continue;
         }
-        $url = trim((string)$storage['url']);
         if (!empty($storage['remove_local']) && is_file($target)) { @unlink($target); }
         $label = trim(pathinfo($originalName, PATHINFO_FILENAME)) ?: $filename;
-        $markdown = $isImage ? '![' . $label . '](' . $url . ')' : '[' . $label . '](' . $url . ')';
+        $safeLabel = strtr(preg_replace('/[\r\n]+/', ' ', $label) ?? $label, [
+            '[' => '［', ']' => '］', '`' => '｀', '*' => '＊', '~' => '～',
+        ]);
+        $markdown = ($isImage ? '!' : '') . '[' . $safeLabel . '](' . $url . ')';
 
         try {
             $now = time();
@@ -2741,99 +2758,40 @@ function apply_pretty_route(): void
     }
 
     $path = '/' . trim(rawurldecode($path), '/');
-
     if ($path === '/' || $path === '/index.php') {
         return;
     }
 
-    if (preg_match('#^/rss\.xml$#i', $path)) {
-        set_route_params(['a' => 'rss']);
-        return;
-    }
-
-    if (preg_match('#^/sitemap\.xml$#i', $path)) {
-        set_route_params(['a' => 'sitemap']);
-        return;
-    }
-
-    if (preg_match('#^/page/(\d+)/?$#i', $path, $matches)) {
-        set_route_params(['a' => 'home', 'p' => $matches[1]]);
-        return;
-    }
-
-    if (preg_match('#^/tags/?$#i', $path)) {
-        set_route_params(['a' => 'tags']);
-        return;
-    }
-
-    if (preg_match('#^/categories/?$#i', $path)) {
-        set_route_params(['a' => 'categories']);
-        return;
-    }
-
-    if (preg_match('#^/links/?$#i', $path)) {
-        set_route_params(['a' => 'links']);
-        return;
-    }
-
-    if (preg_match('#^/tag/(.+)$#u', $path, $matches)) {
-        set_route_params(['a' => 'tag', 'slug' => trim($matches[1], '/')]);
-        return;
-    }
-
-    if (preg_match('#^/category/(.+)$#u', $path, $matches)) {
-        set_route_params(['a' => 'category', 'slug' => trim($matches[1], '/')]);
-        return;
-    }
-
-    if (preg_match('#^/pages/(.+)$#u', $path, $matches)) {
-        set_route_params(['a' => 'page', 'slug' => trim($matches[1], '/')]);
-        return;
-    }
-
-    if (preg_match('#^/archives/?$#i', $path)) {
-        set_route_params(['a' => 'archives']);
-        return;
-    }
-
-    if (preg_match('#^/admin/(posts|comments|categories|tags|links|users|media|ai|mail|s3|themes|settings|plugins|store)/?$#i', $path, $matches)) {
-        set_route_params(['a' => 'admin_' . str_lower_u($matches[1])]);
-        return;
-    }
-
-    if (preg_match('#^/forgot-password/?$#i', $path)) {
-        set_route_params(['a' => 'forgot_password']);
-        return;
-    }
-
-    if (preg_match('#^/reset-password/?$#i', $path)) {
-        set_route_params(['a' => 'reset_password']);
-        return;
-    }
-
-    if (preg_match('#^/(login|logout|admin|write)/?$#i', $path, $matches)) {
-        set_route_params(['a' => str_lower_u($matches[1])]);
-        return;
-    }
-
-    if (preg_match('#^/edit/(\d+)/?$#', $path, $matches)) {
-        set_route_params(['a' => 'edit', 'id' => $matches[1]]);
+    static $staticRoutes = [
+        '/rss.xml' => 'rss', '/sitemap.xml' => 'sitemap', '/tags' => 'tags',
+        '/categories' => 'categories', '/links' => 'links', '/archives' => 'archives',
+        '/forgot-password' => 'forgot_password', '/reset-password' => 'reset_password',
+        '/login' => 'login', '/logout' => 'logout', '/admin' => 'admin', '/write' => 'write',
+    ];
+    $lowerPath = str_lower_u($path);
+    if (isset($staticRoutes[$lowerPath])) {
+        set_route_params(['a' => $staticRoutes[$lowerPath]]);
         return;
     }
 
     if (preg_match('#^/post/(.+)$#u', $path, $matches)) {
-        header('Location: ' . app_path('/archive/' . rawurlencode(trim($matches[1], '/'))), true, 301);
-        exit;
+        redirect_to(app_path('/archive/' . rawurlencode(trim($matches[1], '/'))), 301);
     }
 
-    if (preg_match('#^/archive/(.+)$#u', $path, $matches)) {
-        set_route_params(['a' => 'post', 'slug' => trim($matches[1], '/')]);
-        return;
-    }
-
-    if (preg_match('#^/([^/]+)/?$#u', $path, $matches)) {
-        set_route_params(['a' => 'page', 'slug' => trim($matches[1], '/')]);
-        return;
+    foreach ([
+        ['#^/page/(\d+)$#i', static fn(array $m): array => ['a' => 'home', 'p' => $m[1]]],
+        ['#^/admin/(posts|comments|categories|tags|links|users|media|ai|mail|s3|themes|settings|plugins|store)$#i', static fn(array $m): array => ['a' => 'admin_' . str_lower_u($m[1])]],
+        ['#^/edit/(\d+)$#', static fn(array $m): array => ['a' => 'edit', 'id' => $m[1]]],
+        ['#^/tag/(.+)$#u', static fn(array $m): array => ['a' => 'tag', 'slug' => trim($m[1], '/')]],
+        ['#^/category/(.+)$#u', static fn(array $m): array => ['a' => 'category', 'slug' => trim($m[1], '/')]],
+        ['#^/pages/(.+)$#u', static fn(array $m): array => ['a' => 'page', 'slug' => trim($m[1], '/')]],
+        ['#^/archive/(.+)$#u', static fn(array $m): array => ['a' => 'post', 'slug' => trim($m[1], '/')]],
+        ['#^/([^/]+)$#u', static fn(array $m): array => ['a' => 'page', 'slug' => trim($m[1], '/')]],
+    ] as [$pattern, $resolver]) {
+        if (preg_match($pattern, $path, $matches)) {
+            set_route_params($resolver($matches));
+            return;
+        }
     }
 
     mark_route_not_found();
@@ -3006,7 +2964,9 @@ function theme_asset_url(string $path): string
     $path = trim(str_replace('\\', '/', $path), '/');
     $segments = $path === '' ? [] : explode('/', $path);
 
-    if ($slug === 'default' || !$segments || array_filter($segments, static fn(string $segment): bool => $segment === '' || $segment === '.' || $segment === '..')) {
+    if ($slug === 'default' || !$segments
+        || array_filter($segments, static fn(string $segment): bool => $segment === '' || str_starts_with($segment, '.'))
+        || preg_match('/\.(?:php|json|md)$/i', (string)end($segments))) {
         return '';
     }
 
@@ -3379,7 +3339,13 @@ function site_root_url(bool $trusted = false): string
     }
 
     $scheme = request_is_https() ? 'https' : 'http';
-    $host = (string)($_SERVER['HTTP_HOST'] ?? $_SERVER['SERVER_NAME'] ?? 'localhost');
+    $host = trim((string)($_SERVER['HTTP_HOST'] ?? ''));
+    if ($host === '' || !preg_match('/^[A-Za-z0-9.\-\[\]:]+$/', $host)) {
+        $host = trim((string)($_SERVER['SERVER_NAME'] ?? ''));
+    }
+    if ($host === '' || !preg_match('/^[A-Za-z0-9.\-\[\]:]+$/', $host)) {
+        $host = 'localhost';
+    }
 
     return rtrim($scheme . '://' . $host . app_base_path(), '/');
 }
@@ -3828,6 +3794,17 @@ function render_inline(string $text): string
         $parts = [$text];
     }
 
+    $formatEmphasis = static function (string $value): string {
+        if (str_contains($value, '*')) {
+            $value = preg_replace('/\*\*(.+?)\*\*/u', '<strong>$1</strong>', $value) ?? $value;
+            $value = preg_replace('/\*(.+?)\*/u', '<em>$1</em>', $value) ?? $value;
+        }
+        if (str_contains($value, '~~')) {
+            $value = preg_replace('/~~(.+?)~~/u', '<del>$1</del>', $value) ?? $value;
+        }
+        return $value;
+    };
+
     $html = '';
 
     foreach ($parts as $part) {
@@ -3840,14 +3817,16 @@ function render_inline(string $text): string
             continue;
         }
 
-        // Tokenize bare URLs so existing Markdown links and images cannot be linked twice.
-        $bareLinks = [];
-        if (str_contains($part, '://')) {
-            $marker = "\x1A";
+        $marker = "\x1A";
+        if (str_contains($part, '://') || str_contains($part, '](')) {
             while (str_contains($part, $marker)) {
                 $marker .= "\x1A";
             }
+        }
 
+        // Tokenize bare URLs, images and links so emphasis cannot corrupt HTML attributes.
+        $bareLinks = [];
+        if (str_contains($part, '://')) {
             $part = preg_replace_callback(
                 '~\[!\[.*?\]\([^\s)]+\)\]\([^\s)]+\)|!\[.*?\]\([^\s)]+\)|(?<!!)\[.+?\]\([^\s)]+\)|(?<![A-Z0-9_])(?<bare_url>https?://[A-Z0-9._:/?#\[\]@!$&\'()*+,;=%\~-]+)~iu',
                 static function (array $matches) use (&$bareLinks, $marker): string {
@@ -3862,7 +3841,7 @@ function render_inline(string $text): string
                         return $matches[0];
                     }
 
-                    $token = $marker . count($bareLinks) . $marker;
+                    $token = $marker . 'b' . count($bareLinks) . $marker;
                     $bareLinks[$token] = '<a href="' . h($href) . '" target="_blank" rel="noopener noreferrer">' . h($url) . '</a>';
                     return $token . $suffix;
                 },
@@ -3871,45 +3850,50 @@ function render_inline(string $text): string
         }
 
         $escaped = h($part);
+        $imgTokens = [];
+        $linkTokens = [];
 
         if (str_contains($escaped, '](')) {
             $escaped = preg_replace_callback(
                 '/!\[(.*?)]\(([^\s)]+)\)/u',
-                static function (array $matches): string {
+                static function (array $matches) use (&$imgTokens, $marker): string {
                     $src = safe_link_url(html_entity_decode($matches[2], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
                     if ($src === '#') {
                         return $matches[0];
                     }
 
-                    return '<img src="' . h($src) . '" alt="' . $matches[1] . '" loading="lazy">';
+                    $token = $marker . 'i' . count($imgTokens) . $marker;
+                    $imgTokens[$token] = '<img src="' . h($src) . '" alt="' . $matches[1] . '" loading="lazy">';
+                    return $token;
                 },
                 $escaped
             ) ?? $escaped;
 
             $escaped = preg_replace_callback(
                 '/(?<!!)\[(.+?)]\(([^\s)]+)\)/u',
-                static function (array $matches): string {
+                static function (array $matches) use (&$linkTokens, $imgTokens, $marker, $formatEmphasis): string {
                     $href = safe_link_url(html_entity_decode($matches[2], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
                     if ($href === '#') {
                         return $matches[0];
                     }
 
+                    $label = $formatEmphasis($matches[1]);
+                    if ($imgTokens) {
+                        $label = strtr($label, $imgTokens);
+                    }
                     $external = preg_match('#^https?://#i', $href) === 1;
                     $attrs = $external ? ' target="_blank" rel="noopener noreferrer"' : '';
-                    return '<a href="' . h($href) . '"' . $attrs . '>' . $matches[1] . '</a>';
+                    $token = $marker . 'l' . count($linkTokens) . $marker;
+                    $linkTokens[$token] = '<a href="' . h($href) . '"' . $attrs . '>' . $label . '</a>';
+                    return $token;
                 },
                 $escaped
             ) ?? $escaped;
         }
-        if (str_contains($escaped, '*')) {
-            $escaped = preg_replace('/\*\*(.+?)\*\*/u', '<strong>$1</strong>', $escaped) ?? $escaped;
-            $escaped = preg_replace('/\*(.+?)\*/u', '<em>$1</em>', $escaped) ?? $escaped;
-        }
-        if (str_contains($escaped, '~~')) {
-            $escaped = preg_replace('/~~(.+?)~~/u', '<del>$1</del>', $escaped) ?? $escaped;
-        }
 
-        $html .= $bareLinks ? strtr($escaped, $bareLinks) : $escaped;
+        $escaped = $formatEmphasis($escaped);
+        $tokens = $bareLinks + $linkTokens + $imgTokens;
+        $html .= $tokens ? strtr($escaped, $tokens) : $escaped;
     }
 
     return $html;
@@ -4606,9 +4590,18 @@ function theme_logo_url(): string
 function theme_favicon_url(): string
 {
     $value = trim(setting('favicon_url', default_settings()['favicon_url']));
-    if ($value === '') { $value = 'favicon.png'; }
-    if (preg_match('#^https?://#i', $value) || str_starts_with($value, '/')) { return $value; }
-    return asset_url($value);
+    if ($value === '' || preg_match('/[\x00-\x20\x7f\\\\]/', $value)) {
+        return asset_url('favicon.png');
+    }
+    if (valid_http_url($value, 300)) {
+        return $value;
+    }
+    if (str_starts_with($value, '/')) {
+        return str_starts_with($value, '//') ? asset_url('favicon.png') : $value;
+    }
+    return !str_contains($value, ':') && !preg_match('#(?:^|/)\.\.(?:/|$)#', $value)
+        ? asset_url($value)
+        : asset_url('favicon.png');
 }
 
 function public_quote(): string
@@ -4836,8 +4829,8 @@ function fetch_admin_comments(string $filter, string $search, int $page, int $pe
     }
 
     if ($search !== '') {
-        $where[] = '(c.author_name LIKE ? OR c.author_email LIKE ? OR c.ip_address LIKE ? OR c.reply_to_name LIKE ? OR c.content LIKE ? OR p.title LIKE ?)';
-        $term = '%' . $search . '%';
+        $where[] = "(c.author_name LIKE ? ESCAPE '\\' OR c.author_email LIKE ? ESCAPE '\\' OR c.ip_address LIKE ? ESCAPE '\\' OR c.reply_to_name LIKE ? ESCAPE '\\' OR c.content LIKE ? ESCAPE '\\' OR p.title LIKE ? ESCAPE '\\')";
+        $term = '%' . strtr($search, ['\\' => '\\\\', '%' => '\\%', '_' => '\\_']) . '%';
         array_push($params, $term, $term, $term, $term, $term, $term);
     }
 
@@ -5047,21 +5040,25 @@ function prune_comment_rate_files(): void
             $iterator->seek($cursor);
         }
 
+        $resetCutoff = time() - 3600;
         while ($iterator->valid() && $visited < 64 && $checked < 8) {
             $filename = $iterator->getFilename();
             $isRateFile = $iterator->isFile()
                 && preg_match('/^(?:comment|content-password)-[a-f0-9]{64}\.json$/', $filename);
-            $path = $isRateFile ? $iterator->getPathname() : '';
-            $mtime = $isRateFile ? $iterator->getMTime() : 0;
+            $isResetNotice = !$isRateFile && $iterator->isFile()
+                && preg_match('/^password-reset-[a-f0-9]{16}\.txt$/', $filename);
+            $path = $isRateFile || $isResetNotice ? $iterator->getPathname() : '';
+            $mtime = $isRateFile || $isResetNotice ? $iterator->getMTime() : 0;
             $iterator->next();
             $nextCursor++;
             $visited++;
 
-            if (!$isRateFile) {
+            if (!$isRateFile && !$isResetNotice) {
                 continue;
             }
             $checked++;
-            if ($mtime >= $cutoff) {
+            $fileCutoff = $isResetNotice ? $resetCutoff : $cutoff;
+            if ($mtime >= $fileCutoff) {
                 continue;
             }
 
@@ -5071,7 +5068,7 @@ function prune_comment_rate_files(): void
             }
             if (flock($candidate, LOCK_EX | LOCK_NB)) {
                 $stat = fstat($candidate);
-                if (is_array($stat) && (int)($stat['mtime'] ?? PHP_INT_MAX) < $cutoff) {
+                if (is_array($stat) && (int)($stat['mtime'] ?? PHP_INT_MAX) < $fileCutoff) {
                     @unlink($path);
                 }
                 flock($candidate, LOCK_UN);
@@ -5102,59 +5099,39 @@ function record_comment_attempt(): bool
     ensure_runtime_dirs();
     prune_comment_rate_files();
     $guard = @fopen(comment_rate_guard_file(), 'c+');
-    if ($guard === false) {
+    if ($guard === false || !flock($guard, LOCK_SH)) {
+        if (is_resource($guard)) { fclose($guard); }
         return false;
     }
-    if (!flock($guard, LOCK_SH)) {
-        fclose($guard);
-        return false;
-    }
-
-    $handle = @fopen(comment_rate_file(), 'c+');
-    if ($handle === false) {
-        flock($guard, LOCK_UN);
-        fclose($guard);
-        return false;
-    }
-
-    if (!flock($handle, LOCK_EX)) {
-        fclose($handle);
-        flock($guard, LOCK_UN);
-        fclose($guard);
-        return false;
-    }
-    $raw = stream_get_contents($handle);
-    $state = json_decode($raw ?: '', true);
-    $now = time();
-    if (!is_array($state) || $now - (int)($state['since'] ?? 0) >= 600) {
-        $state = ['count' => 0, 'since' => $now];
-    }
-    $allowed = (int)$state['count'] < 3;
-    if ($allowed) {
-        $state['count'] = (int)$state['count'] + 1;
-    }
-    $encoded = json_encode($state);
-    $stored = is_string($encoded) && rewind($handle);
-    if ($stored) {
-        $length = strlen($encoded);
-        $offset = 0;
-        while ($offset < $length) {
-            $written = fwrite($handle, substr($encoded, $offset));
-            if (!is_int($written) || $written < 1) {
-                $stored = false;
-                break;
+    try {
+        $handle = @fopen(comment_rate_file(), 'c+');
+        if ($handle === false || !flock($handle, LOCK_EX)) {
+            if (is_resource($handle)) { fclose($handle); }
+            return false;
+        }
+        try {
+            $raw = stream_get_contents($handle);
+            $state = json_decode($raw ?: '', true);
+            $now = time();
+            if (!is_array($state) || $now - (int)($state['since'] ?? 0) >= 600) {
+                $state = ['count' => 0, 'since' => $now];
             }
-            $offset += $written;
+            $allowed = (int)$state['count'] < 3;
+            if ($allowed) {
+                $state['count'] = (int)$state['count'] + 1;
+            }
+            $encoded = json_encode($state);
+            $stored = is_string($encoded) && @ftruncate($handle, 0) && rewind($handle)
+                && @fwrite($handle, $encoded) === strlen($encoded) && @fflush($handle);
+            return $allowed && $stored;
+        } finally {
+            flock($handle, LOCK_UN);
+            fclose($handle);
         }
-        if ($stored) {
-            $stored = ftruncate($handle, $length) && fflush($handle);
-        }
+    } finally {
+        flock($guard, LOCK_UN);
+        fclose($guard);
     }
-    flock($handle, LOCK_UN);
-    fclose($handle);
-    flock($guard, LOCK_UN);
-    fclose($guard);
-    return $allowed && $stored;
 }
 
 function comment_error_catalog(): array
@@ -5612,8 +5589,12 @@ function render_layout(string $title, string $content, array $options = []): voi
     http_response_code($status);
     if (!headers_sent()) {
         header('Content-Language: ' . sblog_i18n_locale());
+        header('X-Content-Type-Options: nosniff');
+        header('Referrer-Policy: ' . (string)($options['referrer_policy'] ?? 'strict-origin-when-cross-origin'));
         if ($mode !== 'public') {
             header('X-Frame-Options: SAMEORIGIN');
+            header('Cache-Control: private, no-store, max-age=0');
+            header('Pragma: no-cache');
         }
     }
 
@@ -5683,18 +5664,6 @@ function render_layout(string $title, string $content, array $options = []): voi
 <body class="<?= h($bodyClass) ?>"<?= $pluginSettingsSlug !== '' ? ' data-admin-plugin-settings="' . h($pluginSettingsSlug) . '"' : '' ?>>
   <?php if ($mode !== 'public' && $admin && cached_github_update_info() === null): ?>
   <div hidden data-admin-update-check data-url="<?= h(url_for('check_update')) ?>" data-csrf="<?= h(csrf_token()) ?>" data-link-label="<?= h(sblog_t('查看更新说明')) ?>"></div>
-  <?php endif; ?>
-  <?php if ($mode !== 'public' && $admin): ?>
-  <script>
-    try {
-      if (window.matchMedia('(min-width: 761px) and (max-width: 1280px)').matches
-        && localStorage.getItem('sblog-admin-sidebar-expanded') === '1') {
-        document.body.classList.add('admin-side-expanded');
-      }
-    } catch (error) {
-      // The sidebar keeps its default width when storage is unavailable.
-    }
-  </script>
   <?php endif; ?>
   <?php if ($mode === 'public'): ?>
     <?php theme_action('body_open', $themeContext); ?>
@@ -5871,12 +5840,17 @@ function render_admin_theme_toggle(): string
         . '</span></button>';
 }
 
+/** $summary is accepted for plugins written against the former sidebar; it is no longer rendered. */
 function render_admin_sidebar(string $active, array $summary = []): string
 {
     $siteName = setting('site_name', default_settings()['site_name']);
     $admin = current_admin();
     $adminName = (string)($admin['username'] ?? 'Admin');
     $adminAvatarUrl = trim((string)($admin['avatar_url'] ?? ''));
+    if ($adminAvatarUrl !== '' && (preg_match('/[\x00-\x1F\x7F]/', $adminAvatarUrl)
+        || !preg_match('#^(?:https?://|/(?![/\\\\]))#i', $adminAvatarUrl))) {
+        $adminAvatarUrl = '';
+    }
     $adminInitial = str_sub_u($adminName, 0, 1);
     $userSettingsUrl = url_for('admin_users');
     $unreadComments = unread_comment_count();
@@ -6005,35 +5979,7 @@ function render_admin_sidebar(string $active, array $summary = []): string
             <?php endif; ?>
           <?php endforeach; ?>
         </nav>
-        <button class="admin-side__expand" type="button" data-admin-side-expand aria-controls="admin-sidebar" aria-expanded="false" data-expand-label="<?= h(sblog_t('展开侧边栏')) ?>" data-collapse-label="<?= h(sblog_t('收起边栏')) ?>" aria-label="<?= h(sblog_t('展开侧边栏')) ?>" title="<?= h(sblog_t('展开侧边栏')) ?>">
-          <?= admin_icon('chevron-right') ?>
-          <span class="admin-side__expand-label"><?= h(sblog_t('收起边栏')) ?></span>
-        </button>
       </section>
-
-      <?php if ($summary !== []): ?>
-        <section class="admin-side__panel admin-side__panel--subtle">
-          <p class="admin-side__eyebrow"><?= h($summary['title'] ?? sblog_t('说明')) ?></p>
-
-          <?php if (!empty($summary['stats']) && is_array($summary['stats'])): ?>
-            <dl class="admin-side__stats">
-              <?php foreach ($summary['stats'] as $item): ?>
-                <?php if (!is_array($item)) { continue; } ?>
-                <div>
-                  <dt><?= h($item['label'] ?? '') ?></dt>
-                  <dd><?= h($item['value'] ?? '') ?></dd>
-                </div>
-              <?php endforeach; ?>
-            </dl>
-          <?php elseif (!empty($summary['items']) && is_array($summary['items'])): ?>
-            <ul class="admin-side__list">
-              <?php foreach ($summary['items'] as $item): ?>
-                <li><?= h($item) ?></li>
-              <?php endforeach; ?>
-            </ul>
-          <?php endif; ?>
-        </section>
-      <?php endif; ?>
 
       <div class="admin-side__footer">
         <details class="admin-side__account" data-admin-account>
@@ -6686,6 +6632,7 @@ function render_rss_feed(): void
 
     header('Content-Type: application/rss+xml; charset=UTF-8');
     header('Content-Language: ' . sblog_i18n_locale());
+    header('X-Content-Type-Options: nosniff');
     echo "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
     ?>
 <rss version="2.0">
@@ -6901,11 +6848,11 @@ function render_reset_password_page(string $token, string $error = ''): void
             <input type="hidden" name="token" value="<?= h($token) ?>">
             <div class="field">
               <label for="password"><?= h(sblog_t('新密码')) ?></label>
-              <input id="password" name="password" type="password" autocomplete="new-password" minlength="8" required autofocus>
+              <input id="password" name="password" type="password" autocomplete="new-password" minlength="8" maxlength="72" required autofocus>
             </div>
             <div class="field">
               <label for="password_confirm"><?= h(sblog_t('确认新密码')) ?></label>
-              <input id="password_confirm" name="password_confirm" type="password" autocomplete="new-password" minlength="8" required>
+              <input id="password_confirm" name="password_confirm" type="password" autocomplete="new-password" minlength="8" maxlength="72" required>
             </div>
             <div class="action-row auth-actions">
               <button class="button" type="submit"><?= h(sblog_t('更新密码')) ?></button>
@@ -6918,6 +6865,7 @@ function render_reset_password_page(string $token, string $error = ''): void
     render_layout(sblog_t('设置新密码'), (string)ob_get_clean(), [
         'active' => 'login',
         'description' => sblog_t('设置博客后台新密码'),
+        'referrer_policy' => 'no-referrer',
     ]);
 }
 
@@ -6944,7 +6892,7 @@ function translated_admin_form_errors(array $errors): array
         'Slug 与系统或插件路径冲突，请更换。', 'Slug 与现有文件或目录冲突，请更换。',
         'Slug 已被其他文章或独立页面使用，请更换。',
         '用户名不能为空。', '昵称不能为空。', '邮箱地址格式不正确。', '用户名已存在。',
-        '请输入原密码。', '原密码不正确。', '新密码至少需要 8 个字符。', '两次输入的密码不一致。',
+        '请输入原密码。', '原密码不正确。', '新密码至少需要 8 个字符。', '密码不能超过 72 个字节。', '两次输入的密码不一致。',
         '标题不能为空。', '正文不能为空。', '文章必须选择一个分类。', '发布时间格式不正确。',
         '回复可见标记不能嵌套。', '回复可见结束标记缺少对应的开始标记。', '回复可见内容缺少结束标记。',
         '独立页面使用回复可见内容时必须开启评论。', '不能同时设置和移除文章访问密码。',
@@ -7079,36 +7027,20 @@ function render_admin_page(): void
             </div>
             <div class="panel__body">
               <div class="metric-grid">
+                <?php foreach ([
+                    ['总浏览量', $metrics['total_views'], '公开文章与页面累计'],
+                    ['已发布文章', $metrics['published'], '前台可访问内容'],
+                    ['分类数', $metrics['categories'], '文章分类总数'],
+                    ['平均浏览', $metrics['avg_views'], '按文章数粗略计算'],
+                    ['评论总数', $metrics['comments'], '包含所有审核状态'],
+                    ['待审核评论', $metrics['pending_comments'], '需要管理员处理'],
+                ] as [$metricLabel, $metricValue, $metricTrend]): ?>
                 <div class="metric-card">
-                  <span class="metric-card__label"><?= h(sblog_t('总浏览量')) ?></span>
-                  <strong class="metric-card__value"><?= h($metrics['total_views']) ?></strong>
-                  <span class="metric-card__trend"><?= h(sblog_t('公开文章与页面累计')) ?></span>
+                  <span class="metric-card__label"><?= h(sblog_t($metricLabel)) ?></span>
+                  <strong class="metric-card__value"><?= h($metricValue) ?></strong>
+                  <span class="metric-card__trend"><?= h(sblog_t($metricTrend)) ?></span>
                 </div>
-                <div class="metric-card">
-                  <span class="metric-card__label"><?= h(sblog_t('已发布文章')) ?></span>
-                  <strong class="metric-card__value"><?= h($metrics['published']) ?></strong>
-                  <span class="metric-card__trend"><?= h(sblog_t('前台可访问内容')) ?></span>
-                </div>
-                <div class="metric-card">
-                  <span class="metric-card__label"><?= h(sblog_t('分类数')) ?></span>
-                  <strong class="metric-card__value"><?= h($metrics['categories']) ?></strong>
-                  <span class="metric-card__trend"><?= h(sblog_t('文章分类总数')) ?></span>
-                </div>
-                <div class="metric-card">
-                  <span class="metric-card__label"><?= h(sblog_t('平均浏览')) ?></span>
-                  <strong class="metric-card__value"><?= h($metrics['avg_views']) ?></strong>
-                  <span class="metric-card__trend"><?= h(sblog_t('按文章数粗略计算')) ?></span>
-                </div>
-                <div class="metric-card">
-                  <span class="metric-card__label"><?= h(sblog_t('评论总数')) ?></span>
-                  <strong class="metric-card__value"><?= h($metrics['comments']) ?></strong>
-                  <span class="metric-card__trend"><?= h(sblog_t('包含所有审核状态')) ?></span>
-                </div>
-                <div class="metric-card">
-                  <span class="metric-card__label"><?= h(sblog_t('待审核评论')) ?></span>
-                  <strong class="metric-card__value"><?= h($metrics['pending_comments']) ?></strong>
-                  <span class="metric-card__trend"><?= h(sblog_t('需要管理员处理')) ?></span>
-                </div>
+                <?php endforeach; ?>
               </div>
             </div>
           </section>
@@ -7127,6 +7059,7 @@ function render_sitemap(): void
     $signature = (string)($rows[0]['updated_at'] ?? 0) . ':' . count($rows) . ':' . (string)val('SELECT COALESCE(MAX(updated_at), 0) FROM tag_meta');
     $etag = '"' . sha1($signature) . '"';
     header('Content-Type: application/xml; charset=UTF-8');
+    header('X-Content-Type-Options: nosniff');
     header('Cache-Control: public, max-age=900, stale-while-revalidate=3600');
     header('ETag: ' . $etag);
     if (trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? '')) === $etag) {
@@ -7179,11 +7112,12 @@ function render_links_page(): void
         <div class="friend-links">
           <?php foreach ($links as $link): ?>
             <?php
+            $linkUrl = safe_link_url((string)$link['url']);
             $avatarUrl = safe_link_url((string)$link['icon_url']);
             $initialMatch = [];
             $avatarInitial = preg_match('/^./u', (string)$link['name'], $initialMatch) === 1 ? $initialMatch[0] : '?';
             ?>
-            <a class="friend-link" href="<?= h($link['url']) ?>" target="_blank" rel="noopener noreferrer">
+            <a class="friend-link" href="<?= h($linkUrl) ?>" target="_blank" rel="noopener noreferrer">
               <span class="friend-link__avatar" aria-hidden="true">
                 <span><?= h($avatarInitial) ?></span>
                 <?php if ($avatarUrl !== '#'): ?><img src="<?= h($avatarUrl) ?>" width="24" height="24" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()"><?php endif; ?>
@@ -7503,7 +7437,7 @@ function render_admin_categories_page(array $form = [], array $errors = []): voi
             <div class="panel__body panel__body--flush">
               <?php if ($categories): ?>
                 <div class="table-wrap">
-                  <table class="admin-table">
+                  <table class="admin-table record-table">
                     <thead>
                     <tr>
                       <th><?= h(sblog_t('分类')) ?></th>
@@ -7516,16 +7450,16 @@ function render_admin_categories_page(array $form = [], array $errors = []): voi
                     <tbody>
                     <?php foreach ($categories as $category): ?>
                       <tr>
-                        <td>
+                        <td class="record-table__title">
                           <div class="table-title">
                             <strong><?= h($category['name']) ?></strong>
                             <span><?= h($category['description']) ?></span>
                           </div>
                         </td>
-                        <td><?= h($category['slug']) ?></td>
-                        <td><?= h($category['post_count']) ?></td>
-                        <td><?= h($category['sort_order']) ?></td>
-                        <td>
+                        <td class="record-table__meta" data-label="<?= h(sblog_t('Slug')) ?>"><?= h($category['slug']) ?></td>
+                        <td class="record-table__meta" data-label="<?= h(sblog_t('文章数')) ?>"><?= h($category['post_count']) ?></td>
+                        <td class="record-table__meta" data-label="<?= h(sblog_t('排序')) ?>"><?= h($category['sort_order']) ?></td>
+                        <td class="record-table__actions">
                           <div class="table-actions">
                             <a class="button button--ghost" href="<?= h(url_with_query(url_for('admin_categories'), ['id' => (int)$category['id']])) ?>"><?= h(sblog_t('编辑')) ?></a>
                             <form method="post" action="<?= h(url_for('delete_category')) ?>" data-confirm="<?= h(sblog_t('确定删除这个空分类吗？')) ?>">
@@ -7610,8 +7544,8 @@ function render_admin_links_page(array $form = [], array $errors = []): void
     <?= render_admin_content_start(sblog_t('友情链接'), $sidebar) ?>
       <div class="admin-grid admin-grid--split">
         <section class="panel admin-list-panel"><div class="panel__header"><h2><?= h(sblog_t('链接列表')) ?></h2><p class="panel__meta"><?= h(sblog_t('排序数字越小越靠前。')) ?></p></div><div class="panel__body panel__body--flush">
-          <?php if ($links): ?><div class="table-wrap"><table class="admin-table"><thead><tr><th><?= h(sblog_t('名称')) ?></th><th><?= h(sblog_t('网址')) ?></th><th><?= h(sblog_t('排序')) ?></th><th><?= h(sblog_t('操作')) ?></th></tr></thead><tbody>
-          <?php foreach ($links as $link): ?><tr><td><div class="table-title"><strong><?= h($link['name']) ?></strong><span><?= h($link['description']) ?></span></div></td><td><a href="<?= h($link['url']) ?>" target="_blank" rel="noopener noreferrer"><?= h($link['url']) ?></a></td><td><?= h($link['sort_order']) ?></td><td><div class="table-actions"><a class="button button--ghost" href="<?= h(url_with_query(url_for('admin_links'), ['id' => (int)$link['id']])) ?>"><?= h(sblog_t('编辑')) ?></a><form method="post" action="<?= h(url_for('delete_link')) ?>" data-confirm="<?= h(sblog_t('确定删除这个链接吗？')) ?>"><?= csrf_field() ?><input type="hidden" name="id" value="<?= h($link['id']) ?>"><button class="button button--danger" type="submit"><?= h(sblog_t('删除')) ?></button></form></div></td></tr><?php endforeach; ?>
+          <?php if ($links): ?><div class="table-wrap"><table class="admin-table record-table"><thead><tr><th><?= h(sblog_t('名称')) ?></th><th><?= h(sblog_t('网址')) ?></th><th><?= h(sblog_t('排序')) ?></th><th><?= h(sblog_t('操作')) ?></th></tr></thead><tbody>
+          <?php foreach ($links as $link): ?><tr><td class="record-table__title"><div class="table-title"><strong><?= h($link['name']) ?></strong><span><?= h($link['description']) ?></span></div></td><td class="record-table__meta" data-label="<?= h(sblog_t('网址')) ?>"><a href="<?= h(safe_link_url((string)$link['url'])) ?>" target="_blank" rel="noopener noreferrer"><?= h($link['url']) ?></a></td><td class="record-table__meta" data-label="<?= h(sblog_t('排序')) ?>"><?= h($link['sort_order']) ?></td><td class="record-table__actions"><div class="table-actions"><a class="button button--ghost" href="<?= h(url_with_query(url_for('admin_links'), ['id' => (int)$link['id']])) ?>"><?= h(sblog_t('编辑')) ?></a><form method="post" action="<?= h(url_for('delete_link')) ?>" data-confirm="<?= h(sblog_t('确定删除这个链接吗？')) ?>"><?= csrf_field() ?><input type="hidden" name="id" value="<?= h($link['id']) ?>"><button class="button button--danger" type="submit"><?= h(sblog_t('删除')) ?></button></form></div></td></tr><?php endforeach; ?>
           </tbody></table></div><?php else: ?><div class="empty-state empty-state--inside"><p><?= h(sblog_t('还没有友情链接。')) ?></p></div><?php endif; ?>
         </div></section>
         <section class="panel admin-list-panel"><div class="panel__header"><h2><?= h($editing ? sblog_t('编辑链接') : sblog_t('添加链接')) ?></h2></div><div class="panel__body">
@@ -7755,8 +7689,8 @@ function render_admin_users_page(array $form = [], array $errors = []): void
               </div>
               <div class="field-grid field-grid--triple">
                 <div class="field"><label for="user-current-password"><?= h(sblog_t('原密码')) ?></label><input id="user-current-password" name="current_password" type="password" autocomplete="current-password"></div>
-                <div class="field"><label for="user-password"><?= h(sblog_t('新密码')) ?></label><input id="user-password" name="password" type="password" minlength="8" autocomplete="new-password"></div>
-                <div class="field"><label for="user-password-confirm"><?= h(sblog_t('确认新密码')) ?></label><input id="user-password-confirm" name="password_confirm" type="password" minlength="8" autocomplete="new-password"></div>
+                <div class="field"><label for="user-password"><?= h(sblog_t('新密码')) ?></label><input id="user-password" name="password" type="password" minlength="8" maxlength="72" autocomplete="new-password"></div>
+                <div class="field"><label for="user-password-confirm"><?= h(sblog_t('确认新密码')) ?></label><input id="user-password-confirm" name="password_confirm" type="password" minlength="8" maxlength="72" autocomplete="new-password"></div>
               </div>
               <p class="field-hint"><?= h(sblog_t('留空则不修改。')) ?></p>
             </div>
@@ -7802,8 +7736,8 @@ function render_admin_media_page(): void
     $where = [];
     $params = [];
     if ($search !== '') {
-        $where[] = '(title LIKE ? OR original_name LIKE ? OR caption LIKE ?)';
-        $term = '%' . $search . '%';
+        $where[] = "(title LIKE ? ESCAPE '\\' OR original_name LIKE ? ESCAPE '\\' OR caption LIKE ? ESCAPE '\\')";
+        $term = '%' . strtr($search, ['\\' => '\\\\', '%' => '\\%', '_' => '\\_']) . '%';
         array_push($params, $term, $term, $term);
     }
     if ($type === 'images') {
@@ -7862,10 +7796,13 @@ function render_admin_media_page(): void
           <?php if ($mediaItems): ?>
             <div class="media-library-grid">
               <?php foreach ($mediaItems as $media): ?>
-                <?php $extension = strtoupper(pathinfo((string)$media['original_name'], PATHINFO_EXTENSION)) ?: sblog_t('文件'); ?>
+                <?php
+                $extension = strtoupper(pathinfo((string)$media['original_name'], PATHINFO_EXTENSION)) ?: sblog_t('文件');
+                $mediaUrl = safe_link_url((string)$media['url']);
+                ?>
                 <article class="media-library-item">
-                  <a class="media-library-preview" href="<?= h($media['url']) ?>" target="_blank" rel="noopener noreferrer" aria-label="<?= h(sblog_t('打开文件')) ?>" title="<?= h($media['original_name']) ?>">
-                    <?php if (!empty($media['is_image'])): ?><img src="<?= h($media['url']) ?>" alt="<?= h((string)($media['alt_text'] ?: $media['title'])) ?>" loading="lazy"><?php else: ?><span><?= h(str_sub_u($extension, 0, 8)) ?></span><?php endif; ?>
+                  <a class="media-library-preview" href="<?= h($mediaUrl) ?>" target="_blank" rel="noopener noreferrer" aria-label="<?= h(sblog_t('打开文件')) ?>" title="<?= h($media['original_name']) ?>">
+                    <?php if (!empty($media['is_image'])): ?><img src="<?= h($mediaUrl) ?>" alt="<?= h((string)($media['alt_text'] ?: $media['title'])) ?>" loading="lazy"><?php else: ?><span><?= h(str_sub_u($extension, 0, 8)) ?></span><?php endif; ?>
                   </a>
                   <div class="media-library-meta">
                     <strong title="<?= h($media['original_name']) ?>"><?= h((string)($media['title'] ?: $media['original_name'])) ?></strong>
@@ -7873,7 +7810,7 @@ function render_admin_media_page(): void
                     <span><?= h(pretty_date((int)$media['created_at'], true)) ?><?= (int)$media['width'] > 0 ? ' · ' . h($media['width']) . '×' . h($media['height']) : '' ?></span>
                   </div>
                   <div class="media-library-actions">
-                    <a class="button button--ghost" href="<?= h($media['url']) ?>" target="_blank" rel="noopener noreferrer"><?= h(sblog_t('打开')) ?></a>
+                    <a class="button button--ghost" href="<?= h($mediaUrl) ?>" target="_blank" rel="noopener noreferrer"><?= h(sblog_t('打开')) ?></a>
                     <a class="button button--ghost" href="<?= h(url_with_query(url_for('admin_media'), ['id' => (int)$media['id']])) ?>#media-editor"><?= h(sblog_t('编辑')) ?></a>
                     <form method="post" action="<?= h(url_for('delete_media')) ?>" data-confirm="<?= h(sblog_t('删除此媒体资料？文件将被永久删除。')) ?>"><?= csrf_field() ?><input type="hidden" name="id" value="<?= h($media['id']) ?>"><button class="button button--danger" type="submit"><?= h(sblog_t('删除')) ?></button></form>
                   </div>
@@ -7933,11 +7870,8 @@ function render_admin_store_page(): void
 
         <section class="extension-store admin-animate admin-animate--2" aria-labelledby="extension-store-title">
           <header class="extension-store__header">
-            <div>
-              <h1 id="extension-store-title"><?= h(sblog_t('扩展商店')) ?></h1>
-              <p><?= h(sblog_t('从远程商店安装和更新 SBlog 主题与插件。')) ?></p>
-            </div>
-            <a class="button button--secondary" href="<?= h(url_with_query($storeUrl, ['type' => $filter, 'q' => $search, 'p' => $page, 'refresh' => 1])) ?>"><?= admin_icon('refresh') ?><?= h(sblog_t('刷新列表')) ?></a>
+            <h1 id="extension-store-title"><?= h(sblog_t('扩展商店')) ?></h1>
+            <p><?= h(sblog_t('从远程商店安装和更新 SBlog 主题与插件。')) ?></p>
           </header>
 
           <?php if ((string)($catalog['error'] ?? '') !== ''): ?>
@@ -7961,7 +7895,12 @@ function render_admin_store_page(): void
               <button class="button button--secondary" type="submit"><?= h(sblog_t('搜索')) ?></button>
               <?php if ($search !== ''): ?><a class="button button--ghost" href="<?= h(url_with_query($storeUrl, ['type' => $filter])) ?>"><?= h(sblog_t('清除搜索')) ?></a><?php endif; ?>
             </form>
+            <a class="button button--secondary extension-store__refresh" href="<?= h(url_with_query($storeUrl, ['type' => $filter, 'q' => $search, 'p' => $page, 'refresh' => 1])) ?>"><?= admin_icon('refresh') ?><?= h(sblog_t('刷新列表')) ?></a>
+          </div>
+
+          <div class="extension-store__summary">
             <span class="extension-store__count"><?= h(sblog_tn('{count} 个扩展', $total)) ?></span>
+            <p class="extension-store__trust"><?= h(sblog_t('主题和插件会在服务器上执行代码。仅安装来自可信商店的扩展。')) ?></p>
           </div>
 
           <?php if ($visible): ?>
@@ -7989,7 +7928,7 @@ function render_admin_store_page(): void
                     }
                 }
                 ?>
-                <article class="extension-card<?= $isActive ? ' is-active' : '' ?>">
+                <article class="extension-card extension-card--<?= $type === 'theme' ? 'theme' : 'plugin' ?><?= $isActive ? ' is-active' : '' ?>">
                   <div class="extension-card__icon" aria-hidden="true"><?= admin_icon($type === 'theme' ? 'themes' : 'plugins') ?></div>
                   <div class="extension-card__body">
                     <div class="extension-card__heading">
@@ -8042,8 +7981,6 @@ function render_admin_store_page(): void
           <?php else: ?>
             <div class="empty-state extension-store__empty"><p><?= h(!$extensions && (string)($catalog['error'] ?? '') !== '' ? sblog_t('无法获取扩展列表，请稍后刷新。') : ($search !== '' ? sblog_t('没有匹配的扩展，请尝试其他关键字。') : sblog_t('当前分类暂无可用扩展。'))) ?></p></div>
           <?php endif; ?>
-
-          <p class="extension-store__trust"><?= h(sblog_t('主题和插件会在服务器上执行代码。仅安装来自可信商店的扩展。')) ?></p>
         </section>
     <?php
     render_admin_content_end(sblog_t('扩展商店'), 'store', sblog_t('主题与插件商店'));
@@ -8653,7 +8590,6 @@ function render_editor_page(?array $existing = null, array $form = [], array $er
     $isEdit = $existing !== null;
     $hasContentPassword = $isEdit && trim((string)($existing['content_password_hash'] ?? '')) !== '';
     $showPostFormat = active_theme_slug() === 'photograph';
-    $siteName = setting('site_name', default_settings()['site_name']);
     $editorContext = ['is_edit' => $isEdit, 'post_id' => (int)($existing['id'] ?? 0)];
     $editorActions = [];
     foreach (['slug', 'excerpt', 'content'] as $field) {
@@ -8671,22 +8607,6 @@ function render_editor_page(?array $existing = null, array $form = [], array $er
     ob_start();
     ?>
     <?= render_admin_content_start($isEdit ? sblog_t('编辑内容') : sblog_t('撰写文章'), $sidebar) ?>
-
-        <section class="panel admin-masthead admin-masthead--compact admin-animate admin-animate--2">
-          <div class="panel__body admin-masthead__body">
-            <div class="admin-masthead__intro">
-              <img class="admin-masthead__logo" src="<?= h(theme_logo_url()) ?>" width="72" height="72" alt="<?= h($siteName) ?>">
-              <div class="admin-masthead__copy">
-                <p class="admin-masthead__eyebrow"><?= h($isEdit ? sblog_t('编辑') : sblog_t('撰写')) ?></p>
-                <h1 class="admin-masthead__title"><?= h($isEdit ? sblog_t('编辑内容') : sblog_t('撰写文章')) ?></h1>
-                <p class="admin-masthead__lead"><?= h(sblog_t('支持基础 Markdown，可创建文章或独立页面。')) ?></p>
-              </div>
-            </div>
-            <div class="admin-masthead__actions">
-              <a class="button button--secondary" href="<?= h(url_for('admin')) ?>"><?= h(sblog_t('返回后台')) ?></a>
-            </div>
-          </div>
-        </section>
 
         <section class="panel editor-panel admin-animate admin-animate--3">
           <div class="panel__body">
@@ -9068,50 +8988,35 @@ switch ($action) {
                 redirect_to($returnUrl);
             }
 
-            if ($parentId > 0) {
-                $inserted = q(
-                    "INSERT INTO comments(post_id, user_id, parent_id, reply_to_name, author_name, author_email, author_url, content, status, is_read, ip_hash, ip_address, user_agent, created_at, updated_at)
-                     SELECT ?, ?, parent.id, parent.author_name, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                     FROM comments parent
-                     WHERE parent.id = ? AND parent.post_id = ? AND parent.status = 'approved'
-                       AND NOT EXISTS (
-                           SELECT 1 FROM comments duplicate
-                           WHERE duplicate.post_id = ? AND COALESCE(duplicate.parent_id, 0) = parent.id
-                             AND {$duplicateIdentitySql} AND duplicate.content = ? AND duplicate.created_at >= ?
-                       )",
-                    array_merge($insertParams, [$parentId, $postId, $postId, $duplicateIdentityValue, $comment['content'], $duplicateCutoff])
-                )->rowCount();
-                if ($inserted !== 1) {
-                    $targetStillAvailable = approved_reply_target($postId, $parentId) !== null;
-                    $database->exec('ROLLBACK');
-                    if ($targetStillAvailable) {
-                        $failureMessage = '这条评论已经提交过了。';
-                    } else {
-                        $comment['parent_id'] = '';
-                        $failureMessage = '回复目标已不可用，请重新选择。';
-                    }
-                    set_comment_feedback($postId, $comment, [$failureMessage]);
-                    redirect_to($returnUrl);
+            $parentExpr = $parentId > 0 ? 'parent.id, parent.author_name' : "NULL, ''";
+            $fromWhere = $parentId > 0
+                ? "FROM comments parent WHERE parent.id = ? AND parent.post_id = ? AND parent.status = 'approved' AND"
+                : 'WHERE';
+            $dupParentExpr = $parentId > 0 ? 'parent.id' : '0';
+            $extraParams = $parentId > 0 ? [$parentId, $postId] : [];
+            $inserted = q(
+                "INSERT INTO comments(post_id, user_id, parent_id, reply_to_name, author_name, author_email, author_url, content, status, is_read, ip_hash, ip_address, user_agent, created_at, updated_at)
+                 SELECT ?, ?, {$parentExpr}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                 {$fromWhere} NOT EXISTS (
+                     SELECT 1 FROM comments duplicate
+                     WHERE duplicate.post_id = ? AND COALESCE(duplicate.parent_id, 0) = {$dupParentExpr}
+                       AND {$duplicateIdentitySql} AND duplicate.content = ? AND duplicate.created_at >= ?
+                 )",
+                array_merge($insertParams, $extraParams, [$postId, $duplicateIdentityValue, $comment['content'], $duplicateCutoff])
+            )->rowCount();
+            if ($inserted !== 1) {
+                $targetGone = $parentId > 0 && approved_reply_target($postId, $parentId) === null;
+                $database->exec('ROLLBACK');
+                if ($targetGone) {
+                    $comment['parent_id'] = '';
+                    $failureMessage = '回复目标已不可用，请重新选择。';
+                } else {
+                    $failureMessage = '这条评论已经提交过了。';
                 }
-                $commentId = (int)$database->lastInsertId();
-            } else {
-                $inserted = q(
-                    "INSERT INTO comments(post_id, user_id, parent_id, reply_to_name, author_name, author_email, author_url, content, status, is_read, ip_hash, ip_address, user_agent, created_at, updated_at)
-                     SELECT ?, ?, NULL, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM comments duplicate
-                         WHERE duplicate.post_id = ? AND COALESCE(duplicate.parent_id, 0) = 0
-                           AND {$duplicateIdentitySql} AND duplicate.content = ? AND duplicate.created_at >= ?
-                     )",
-                    array_merge($insertParams, [$postId, $duplicateIdentityValue, $comment['content'], $duplicateCutoff])
-                )->rowCount();
-                if ($inserted !== 1) {
-                    $database->exec('ROLLBACK');
-                    set_comment_feedback($postId, $comment, ['这条评论已经提交过了。']);
-                    redirect_to($returnUrl);
-                }
-                $commentId = (int)$database->lastInsertId();
+                set_comment_feedback($postId, $comment, [$failureMessage]);
+                redirect_to($returnUrl);
             }
+            $commentId = (int)$database->lastInsertId();
             $database->exec('COMMIT');
             remember_reply_hidden_comment($postId, $commentId);
             if ($isRead === 0) {
@@ -9222,8 +9127,11 @@ switch ($action) {
             $password = (string)($_POST['password'] ?? '');
             $confirm = (string)($_POST['password_confirm'] ?? '');
 
-            if (strlen($password) < 8) {
+            if (str_len_u($password) < 8) {
                 render_reset_password_page($token, sblog_t('新密码至少需要 8 个字符。'));
+            }
+            if (strlen($password) > 72) {
+                render_reset_password_page($token, sblog_t('密码不能超过 72 个字节。'));
             }
             if ($password !== $confirm) {
                 render_reset_password_page($token, sblog_t('两次输入的密码不一致。'));
@@ -9233,6 +9141,9 @@ switch ($action) {
             q('UPDATE users SET password_hash = ? WHERE id = ?', [password_hash($password, PASSWORD_DEFAULT), (int)$reset['user_id']]);
             q('UPDATE password_resets SET used_at = ? WHERE id = ?', [$now, (int)$reset['id']]);
             q('UPDATE password_resets SET used_at = ? WHERE user_id = ? AND used_at = 0', [$now, (int)$reset['user_id']]);
+            @unlink(password_reset_notice_path($token));
+            session_regenerate_id(true);
+            unset($_SESSION['csrf_token']);
             set_flash('success', sblog_t('密码已更新，请使用新密码登录。'));
             redirect_to(url_for('login'));
         }
@@ -9380,7 +9291,7 @@ switch ($action) {
             $returnTo = 'store';
         }
         $returnSearch = extension_store_search_query($_POST['return_q'] ?? null);
-        $returnPage = is_string($_POST['return_page'] ?? null) && preg_match('/^[0-9]+$/D', $_POST['return_page']) === 1
+        $returnPage = is_string($_POST['return_page'] ?? null) && is_ascii_digits($_POST['return_page'])
             ? max(1, (int)$_POST['return_page']) : 1;
         try {
             $catalog = extension_store_catalog();
@@ -9412,7 +9323,7 @@ switch ($action) {
         require_admin_post(url_for('admin_plugins'));
         $type = trim((string)($_POST['type'] ?? ''));
         $slug = trim((string)($_POST['slug'] ?? ''));
-        $returnPage = is_scalar($_POST['return_page'] ?? null) && preg_match('/^[0-9]+$/D', (string)$_POST['return_page']) === 1 ? max(1, (int)$_POST['return_page']) : 1;
+        $returnPage = is_scalar($_POST['return_page'] ?? null) && is_ascii_digits((string)$_POST['return_page']) ? max(1, (int)$_POST['return_page']) : 1;
         $returnUrl = url_with_query($type === 'theme' ? url_for('admin_themes') : url_for('admin_plugins'), ['p' => $returnPage]);
         try {
             uninstall_extension($type, $slug);
@@ -9439,7 +9350,7 @@ switch ($action) {
 
     case 'toggle_plugin':
         require_admin_post(url_for('admin_plugins'));
-        $returnPage = is_scalar($_POST['return_page'] ?? null) && preg_match('/^[0-9]+$/D', (string)$_POST['return_page']) === 1 ? max(1, (int)$_POST['return_page']) : 1;
+        $returnPage = is_scalar($_POST['return_page'] ?? null) && is_ascii_digits((string)$_POST['return_page']) ? max(1, (int)$_POST['return_page']) : 1;
         $returnUrl = url_with_query(url_for('admin_plugins'), ['p' => $returnPage]);
         $slug = trim((string)($_POST['plugin'] ?? ''));
         $operation = (string)($_POST['operation'] ?? '');
@@ -9511,7 +9422,7 @@ switch ($action) {
 
     case 'activate_theme':
         require_admin_post(url_for('admin_themes'));
-        $returnPage = is_scalar($_POST['return_page'] ?? null) && preg_match('/^[0-9]+$/D', (string)$_POST['return_page']) === 1 ? max(1, (int)$_POST['return_page']) : 1;
+        $returnPage = is_scalar($_POST['return_page'] ?? null) && is_ascii_digits((string)$_POST['return_page']) ? max(1, (int)$_POST['return_page']) : 1;
         $returnUrl = url_with_query(url_for('admin_themes'), ['p' => $returnPage]);
         $themeSlug = trim((string)($_POST['theme'] ?? ''));
         $acceptsJson = str_contains(strtolower((string)($_SERVER['HTTP_ACCEPT'] ?? '')), 'application/json');
@@ -9775,7 +9686,8 @@ switch ($action) {
             $passwordHash = (string)(val('SELECT password_hash FROM users WHERE id = ?', [$id]) ?? '');
             if ($currentPassword === '') { $errors[] = '请输入原密码。'; }
             elseif ($passwordHash === '' || !password_verify($currentPassword, $passwordHash)) { $errors[] = '原密码不正确。'; }
-            if (strlen($password) < 8) { $errors[] = '新密码至少需要 8 个字符。'; }
+            if (str_len_u($password) < 8) { $errors[] = '新密码至少需要 8 个字符。'; }
+            elseif (strlen($password) > 72) { $errors[] = '密码不能超过 72 个字节。'; }
             if ($password !== $passwordConfirm) { $errors[] = '两次输入的密码不一致。'; }
         }
         $profileForm = array_merge(['username' => $username, 'nickname' => $nickname, 'email' => $email, 'avatar_url' => $avatarUrl, 'website_url' => $websiteUrl, 'signature' => $signature], $socialProfiles);
@@ -9843,7 +9755,7 @@ switch ($action) {
 
     case 'change_status':
         require_admin_post(url_for('admin_posts'));
-        $returnPage = is_scalar($_POST['return_page'] ?? null) && preg_match('/^[0-9]+$/D', (string)$_POST['return_page']) === 1 ? max(1, (int)$_POST['return_page']) : 1;
+        $returnPage = is_scalar($_POST['return_page'] ?? null) && is_ascii_digits((string)$_POST['return_page']) ? max(1, (int)$_POST['return_page']) : 1;
         $id = (int)($_POST['id'] ?? 0);
         $status = (string)($_POST['status'] ?? 'draft');
         $post = fetch_post_by_id($id);
@@ -9862,7 +9774,7 @@ switch ($action) {
 
     case 'delete_post':
         require_admin_post(url_for('admin_posts'));
-        $returnPage = is_scalar($_POST['return_page'] ?? null) && preg_match('/^[0-9]+$/D', (string)$_POST['return_page']) === 1 ? max(1, (int)$_POST['return_page']) : 1;
+        $returnPage = is_scalar($_POST['return_page'] ?? null) && is_ascii_digits((string)$_POST['return_page']) ? max(1, (int)$_POST['return_page']) : 1;
         $id = (int)($_POST['id'] ?? 0);
         q('DELETE FROM posts WHERE id = ?', [$id]);
         set_flash('success', sblog_t('文章已删除。'));

@@ -322,6 +322,7 @@ function sblog_english_language_map(): array
         '密码已更新，请使用新密码登录。' => 'The password was updated. Sign in with the new password.',
         '两次输入的密码不一致。' => 'The passwords do not match.',
         '新密码至少需要 8 个字符。' => 'The new password must contain at least 8 characters.',
+        '密码不能超过 72 个字节。' => 'The password cannot exceed 72 bytes.',
         '密码至少需要 8 个字符。' => 'The password must contain at least 8 characters.',
         '请求已失效' => 'Request expired',
         '请刷新页面后重试。' => 'Refresh the page and try again.',

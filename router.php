@@ -30,7 +30,10 @@ $pathIsPrivate = static function (string $path) use ($publicExtensions): bool {
             return true;
         }
     }
-    if (preg_match('#^/(?:data|cache)(?:/|$)#i', $path)) {
+    if (preg_match('#^/(?:data|cache|tests|store|Backup)(?:/|$)#i', $path)) {
+        return true;
+    }
+    if (preg_match('#^/uploads/.*\.(?:php[0-9]*|phtml|phar|cgi|pl|py|rb|asp|aspx|jsp)(?:[./]|$)#i', $path)) {
         return true;
     }
     return preg_match('#^/(?:themes|plugins)(?:/|$)#i', $path) === 1

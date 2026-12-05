@@ -23,6 +23,14 @@ session_set_cookie_params([
 ]);
 session_start();
 
+if (!headers_sent()) {
+    header('X-Frame-Options: SAMEORIGIN');
+    header('X-Content-Type-Options: nosniff');
+    header('Referrer-Policy: strict-origin-when-cross-origin');
+    header('Cache-Control: private, no-store, max-age=0');
+    header('Pragma: no-cache');
+}
+
 const UPDATE_DATA_DIR = __DIR__ . '/data';
 const UPDATE_CACHE_DIR = __DIR__ . '/cache';
 const UPDATE_CONFIG_FILE = UPDATE_DATA_DIR . '/config.php';
@@ -67,12 +75,20 @@ function update_database(string $file): PDO
 
 function update_has_column(PDO $db, string $table, string $column): bool
 {
+    $table = preg_replace('/[^a-z_]/i', '', $table) ?: $table;
     foreach ($db->query('PRAGMA table_info(' . $table . ')')->fetchAll() as $row) {
         if ((string)$row['name'] === $column) {
             return true;
         }
     }
     return false;
+}
+
+function update_schema_exists(PDO $db, string $type, string $name): bool
+{
+    $statement = $db->prepare('SELECT 1 FROM sqlite_master WHERE type = ? AND name = ? LIMIT 1');
+    $statement->execute([$type, $name]);
+    return (bool)$statement->fetchColumn();
 }
 
 function update_default_settings(): array
@@ -101,7 +117,7 @@ function update_default_settings(): array
 function update_write_settings_cache(PDO $db): void
 {
     if (!is_dir(UPDATE_CACHE_DIR)) {
-        mkdir(UPDATE_CACHE_DIR, 0775, true);
+        mkdir(UPDATE_CACHE_DIR, 0755, true);
     }
 
     $settings = update_default_settings();
@@ -109,7 +125,13 @@ function update_write_settings_cache(PDO $db): void
         $settings[(string)$row['name']] = (string)$row['value'];
     }
 
-    file_put_contents(UPDATE_SETTINGS_CACHE_FILE, "<?php\nreturn " . var_export($settings, true) . ";\n", LOCK_EX);
+    $code = "<?php\nreturn " . var_export($settings, true) . ";\n";
+    $tmp = UPDATE_CACHE_DIR . '/.settings.' . bin2hex(random_bytes(4)) . '.tmp';
+    if (@file_put_contents($tmp, $code, LOCK_EX) === false || !@rename($tmp, UPDATE_SETTINGS_CACHE_FILE)) {
+        @unlink($tmp);
+        file_put_contents(UPDATE_SETTINGS_CACHE_FILE, $code, LOCK_EX);
+    }
+    if (function_exists('opcache_invalidate')) { @opcache_invalidate(UPDATE_SETTINGS_CACHE_FILE, true); }
 }
 
 $databaseFile = update_database_file();
@@ -166,24 +188,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$databaseIsNewer) {
         try {
             $db->exec('BEGIN IMMEDIATE');
             $changes = [];
-            if (!update_has_column($db, 'posts', 'is_pinned')) {
-                $db->exec('ALTER TABLE posts ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0');
-                $changes[] = '新增文章置顶字段';
+            foreach ([
+                'is_pinned' => ['INTEGER NOT NULL DEFAULT 0', '新增文章置顶字段'],
+                'allow_comments' => ['INTEGER NOT NULL DEFAULT 0', '新增独立页评论开关'],
+                'content_password_hash' => ["TEXT NOT NULL DEFAULT ''", '新增文章密码保护字段'],
+            ] as $column => [$definition, $label]) {
+                if (!update_has_column($db, 'posts', $column)) {
+                    $db->exec("ALTER TABLE posts ADD COLUMN {$column} {$definition}");
+                    $changes[] = $label;
+                }
             }
-            if (!update_has_column($db, 'posts', 'allow_comments')) {
-                $db->exec('ALTER TABLE posts ADD COLUMN allow_comments INTEGER NOT NULL DEFAULT 0');
-                $changes[] = '新增独立页评论开关';
+            foreach ([
+                'UPDATE posts SET is_pinned = 0 WHERE is_pinned IS NULL',
+                'UPDATE posts SET allow_comments = 0 WHERE allow_comments IS NULL',
+                "UPDATE posts SET content_password_hash = '' WHERE content_password_hash IS NULL",
+                'CREATE INDEX IF NOT EXISTS idx_posts_public_pinned ON posts(kind, status, is_pinned DESC, published_at DESC, id DESC)',
+            ] as $sql) {
+                $db->exec($sql);
             }
-            if (!update_has_column($db, 'posts', 'content_password_hash')) {
-                $db->exec("ALTER TABLE posts ADD COLUMN content_password_hash TEXT NOT NULL DEFAULT ''");
-                $changes[] = '新增文章密码保护字段';
-            }
-            $db->exec('UPDATE posts SET is_pinned = 0 WHERE is_pinned IS NULL');
-            $db->exec('UPDATE posts SET allow_comments = 0 WHERE allow_comments IS NULL');
-            $db->exec("UPDATE posts SET content_password_hash = '' WHERE content_password_hash IS NULL");
-            $db->exec('CREATE INDEX IF NOT EXISTS idx_posts_public_pinned ON posts(kind, status, is_pinned DESC, published_at DESC, id DESC)');
-            $commentsExist = (bool)$db->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'comments' LIMIT 1")->fetchColumn();
-            $db->exec(
+            $commentsExist = update_schema_exists($db, 'table', 'comments');
+            $viewsExist = update_schema_exists($db, 'table', 'post_views');
+            $likesExist = update_schema_exists($db, 'table', 'post_likes');
+            $mediaExists = update_schema_exists($db, 'table', 'media');
+            $mailSettingsExist = update_schema_exists($db, 'table', 'mail_settings');
+            $s3SettingsExist = update_schema_exists($db, 'table', 's3_settings');
+            $tagIndexExists = update_schema_exists($db, 'table', 'post_tags');
+            $emailApprovalIndexExists = update_schema_exists($db, 'index', 'idx_comments_visitor_email_approval');
+
+            foreach ([
                 "CREATE TABLE IF NOT EXISTS comments(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     post_id INTEGER NOT NULL,
@@ -205,36 +237,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$databaseIsNewer) {
                     FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE,
                     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL,
                     FOREIGN KEY(parent_id) REFERENCES comments(id) ON DELETE SET NULL
-                )"
-            );
-            $viewsExist = (bool)$db->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'post_views' LIMIT 1")->fetchColumn();
-            $db->exec(
+                )",
                 "CREATE TABLE IF NOT EXISTS post_views(
                     post_id INTEGER NOT NULL,
                     ip_hash TEXT NOT NULL,
                     created_at INTEGER NOT NULL,
                     PRIMARY KEY(post_id, ip_hash),
                     FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE
-                ) WITHOUT ROWID"
-            );
-            if (!$viewsExist) {
-                $changes[] = '新增文章独立访客计数表';
-            }
-            $likesExist = (bool)$db->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'post_likes' LIMIT 1")->fetchColumn();
-            $db->exec(
+                ) WITHOUT ROWID",
                 "CREATE TABLE IF NOT EXISTS post_likes(
                     post_id INTEGER NOT NULL,
                     ip_hash TEXT NOT NULL,
                     created_at INTEGER NOT NULL,
                     PRIMARY KEY(post_id, ip_hash),
                     FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE
-                ) WITHOUT ROWID"
-            );
-            if (!$likesExist) {
-                $changes[] = '新增文章点赞数据表';
-            }
-            $mediaExists = (bool)$db->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'media' LIMIT 1")->fetchColumn();
-            $db->exec(
+                ) WITHOUT ROWID",
                 "CREATE TABLE IF NOT EXISTS media(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     original_name TEXT NOT NULL,
@@ -252,61 +269,51 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$databaseIsNewer) {
                     height INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
-                )"
-            );
-            $db->exec('CREATE INDEX IF NOT EXISTS idx_media_created ON media(created_at DESC, id DESC)');
-            $db->exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_media_local_path ON media(local_path) WHERE local_path <> ''");
-            if (!$mediaExists) {
-                $changes[] = '新增媒体资料表和查询索引';
+                )",
+                "CREATE TABLE IF NOT EXISTS ai_settings(name TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
+                "CREATE TABLE IF NOT EXISTS mail_settings(name TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
+                "CREATE TABLE IF NOT EXISTS s3_settings(name TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
+                'CREATE INDEX IF NOT EXISTS idx_media_created ON media(created_at DESC, id DESC)',
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_media_local_path ON media(local_path) WHERE local_path <> ''",
+            ] as $sql) {
+                $db->exec($sql);
             }
-            $replyFieldsAdded = false;
-            if (!update_has_column($db, 'comments', 'parent_id')) {
-                $db->exec('ALTER TABLE comments ADD COLUMN parent_id INTEGER REFERENCES comments(id) ON DELETE SET NULL');
-                $replyFieldsAdded = true;
-            }
-            if (!update_has_column($db, 'comments', 'reply_to_name')) {
-                $db->exec("ALTER TABLE comments ADD COLUMN reply_to_name TEXT NOT NULL DEFAULT ''");
-                $replyFieldsAdded = true;
-            }
-            $userFieldAdded = false;
-            if (!update_has_column($db, 'comments', 'user_id')) {
-                $db->exec('ALTER TABLE comments ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE SET NULL');
-                $userFieldAdded = true;
-            }
-            if (!update_has_column($db, 'comments', 'ip_address')) {
-                $db->exec("ALTER TABLE comments ADD COLUMN ip_address TEXT NOT NULL DEFAULT ''");
-                $changes[] = '新增评论 IP 地址字段';
-            }
-            if (!update_has_column($db, 'comments', 'reply_notified_at')) {
-                $db->exec('ALTER TABLE comments ADD COLUMN reply_notified_at INTEGER NOT NULL DEFAULT 0');
-                $changes[] = '新增评论回复通知状态';
-            }
-            $emailApprovalIndexExists = (bool)$db->query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_comments_visitor_email_approval' LIMIT 1")->fetchColumn();
-            $db->exec('CREATE INDEX IF NOT EXISTS idx_comments_post_public ON comments(post_id, status, created_at, id)');
-            $db->exec('CREATE INDEX IF NOT EXISTS idx_comments_moderation ON comments(status, created_at DESC, id DESC)');
-            $db->exec('CREATE INDEX IF NOT EXISTS idx_comments_unread ON comments(is_read, created_at DESC, id DESC)');
-            $db->exec('CREATE INDEX IF NOT EXISTS idx_comments_ip_recent ON comments(ip_hash, created_at DESC)');
-            $db->exec('CREATE INDEX IF NOT EXISTS idx_comments_parent ON comments(parent_id, created_at, id)');
-            $db->exec('CREATE INDEX IF NOT EXISTS idx_comments_user_recent ON comments(user_id, created_at DESC)');
-            $db->exec("CREATE INDEX IF NOT EXISTS idx_comments_visitor_email_approval ON comments(author_email COLLATE NOCASE, status) WHERE user_id IS NULL");
-            if (!$commentsExist) {
-                $changes[] = '新增评论数据表和查询索引';
-            } elseif ($replyFieldsAdded) {
-                $changes[] = '新增评论回复字段和查询索引';
-            }
-            if ($userFieldAdded) {
-                $changes[] = '新增登录用户评论关联字段和查询索引';
-            }
-            if ($commentsExist && !$emailApprovalIndexExists) {
-                $changes[] = '新增评论邮箱审核查询索引';
-            }
+            if (!$viewsExist) { $changes[] = '新增文章独立访客计数表'; }
+            if (!$likesExist) { $changes[] = '新增文章点赞数据表'; }
+            if (!$mediaExists) { $changes[] = '新增媒体资料表和查询索引'; }
 
-            $db->exec(
-                "CREATE TABLE IF NOT EXISTS ai_settings(
-                    name TEXT PRIMARY KEY,
-                    value TEXT NOT NULL DEFAULT ''
-                )"
-            );
+            $replyFieldsAdded = false;
+            $userFieldAdded = false;
+            foreach ([
+                'parent_id' => 'INTEGER REFERENCES comments(id) ON DELETE SET NULL',
+                'reply_to_name' => "TEXT NOT NULL DEFAULT ''",
+                'user_id' => 'INTEGER REFERENCES users(id) ON DELETE SET NULL',
+                'ip_address' => "TEXT NOT NULL DEFAULT ''",
+                'reply_notified_at' => 'INTEGER NOT NULL DEFAULT 0',
+            ] as $column => $definition) {
+                if (update_has_column($db, 'comments', $column)) { continue; }
+                $db->exec("ALTER TABLE comments ADD COLUMN {$column} {$definition}");
+                if ($column === 'parent_id' || $column === 'reply_to_name') { $replyFieldsAdded = true; }
+                elseif ($column === 'user_id') { $userFieldAdded = true; }
+                elseif ($column === 'ip_address') { $changes[] = '新增评论 IP 地址字段'; }
+                elseif ($column === 'reply_notified_at') { $changes[] = '新增评论回复通知状态'; }
+            }
+            foreach ([
+                'CREATE INDEX IF NOT EXISTS idx_comments_post_public ON comments(post_id, status, created_at, id)',
+                'CREATE INDEX IF NOT EXISTS idx_comments_moderation ON comments(status, created_at DESC, id DESC)',
+                'CREATE INDEX IF NOT EXISTS idx_comments_unread ON comments(is_read, created_at DESC, id DESC)',
+                'CREATE INDEX IF NOT EXISTS idx_comments_ip_recent ON comments(ip_hash, created_at DESC)',
+                'CREATE INDEX IF NOT EXISTS idx_comments_parent ON comments(parent_id, created_at, id)',
+                'CREATE INDEX IF NOT EXISTS idx_comments_user_recent ON comments(user_id, created_at DESC)',
+                "CREATE INDEX IF NOT EXISTS idx_comments_visitor_email_approval ON comments(author_email COLLATE NOCASE, status) WHERE user_id IS NULL",
+            ] as $sql) {
+                $db->exec($sql);
+            }
+            if (!$commentsExist) { $changes[] = '新增评论数据表和查询索引'; }
+            elseif ($replyFieldsAdded) { $changes[] = '新增评论回复字段和查询索引'; }
+            if ($userFieldAdded) { $changes[] = '新增登录用户评论关联字段和查询索引'; }
+            if ($commentsExist && !$emailApprovalIndexExists) { $changes[] = '新增评论邮箱审核查询索引'; }
+
             $legacyAiSettings = $db->query("SELECT name, value FROM settings WHERE name LIKE 'ai\\_%' ESCAPE '\\'")->fetchAll();
             if ($legacyAiSettings) {
                 $statement = $db->prepare('INSERT OR REPLACE INTO ai_settings(name, value) VALUES(?, ?)');
@@ -316,28 +323,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$databaseIsNewer) {
                 $db->exec("DELETE FROM settings WHERE name LIKE 'ai\\_%' ESCAPE '\\'");
                 $changes[] = '迁移 AI 设置到独立数据表';
             }
-
-            $mailSettingsExist = (bool)$db->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mail_settings' LIMIT 1")->fetchColumn();
-            $db->exec(
-                "CREATE TABLE IF NOT EXISTS mail_settings(
-                    name TEXT PRIMARY KEY,
-                    value TEXT NOT NULL DEFAULT ''
-                )"
-            );
-            if (!$mailSettingsExist) {
-                $changes[] = '新增邮件通知设置表';
-            }
-
-            $s3SettingsExist = (bool)$db->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 's3_settings' LIMIT 1")->fetchColumn();
-            $db->exec(
-                "CREATE TABLE IF NOT EXISTS s3_settings(
-                    name TEXT PRIMARY KEY,
-                    value TEXT NOT NULL DEFAULT ''
-                )"
-            );
-            if (!$s3SettingsExist) {
-                $changes[] = '新增 S3 上传设置表';
-            }
+            if (!$mailSettingsExist) { $changes[] = '新增邮件通知设置表'; }
+            if (!$s3SettingsExist) { $changes[] = '新增 S3 上传设置表'; }
 
             $socialFieldsChanged = false;
             foreach (['github_url', 'qq_url', 'wechat_url', 'weibo_url', 'x_url', 'telegram_url', 'mastodon_url', 'bilibili_url', 'instagram_url', 'tiktok_url'] as $column) {
@@ -350,11 +337,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$databaseIsNewer) {
                 $db->exec('ALTER TABLE users DROP COLUMN social_links');
                 $socialFieldsChanged = true;
             }
-            if ($socialFieldsChanged) {
-                $changes[] = '更新用户社交平台字段';
-            }
+            if ($socialFieldsChanged) { $changes[] = '更新用户社交平台字段'; }
 
-            $tagIndexExists = (bool)$db->query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'post_tags' LIMIT 1")->fetchColumn();
             foreach ([
                 "CREATE TABLE IF NOT EXISTS post_tags(
                     post_id INTEGER NOT NULL,
@@ -362,19 +346,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$databaseIsNewer) {
                     position INTEGER NOT NULL,
                     PRIMARY KEY(post_id, label)
                 ) WITHOUT ROWID",
-                "CREATE INDEX IF NOT EXISTS idx_post_tags_label ON post_tags(label, post_id)",
-                "CREATE TABLE IF NOT EXISTS post_tag_queue(post_id INTEGER PRIMARY KEY)",
-                "CREATE TRIGGER IF NOT EXISTS post_tag_queue_insert AFTER INSERT ON posts BEGIN
+                'CREATE INDEX IF NOT EXISTS idx_post_tags_label ON post_tags(label, post_id)',
+                'CREATE TABLE IF NOT EXISTS post_tag_queue(post_id INTEGER PRIMARY KEY)',
+                'CREATE TRIGGER IF NOT EXISTS post_tag_queue_insert AFTER INSERT ON posts BEGIN
                     INSERT OR IGNORE INTO post_tag_queue(post_id) VALUES(new.id);
-                END",
-                "CREATE TRIGGER IF NOT EXISTS post_tag_queue_update AFTER UPDATE OF tags ON posts WHEN new.tags IS NOT old.tags BEGIN
+                END',
+                'CREATE TRIGGER IF NOT EXISTS post_tag_queue_update AFTER UPDATE OF tags ON posts WHEN new.tags IS NOT old.tags BEGIN
                     INSERT OR IGNORE INTO post_tag_queue(post_id) VALUES(new.id);
-                END",
-                "CREATE TRIGGER IF NOT EXISTS post_tag_queue_delete AFTER DELETE ON posts BEGIN
+                END',
+                'CREATE TRIGGER IF NOT EXISTS post_tag_queue_delete AFTER DELETE ON posts BEGIN
                     DELETE FROM post_tags WHERE post_id = old.id;
                     DELETE FROM post_tag_queue WHERE post_id = old.id;
-                END",
-            ] as $sql) { $db->exec($sql); }
+                END',
+            ] as $sql) {
+                $db->exec($sql);
+            }
             if (!$tagIndexExists) {
                 $db->exec('INSERT OR IGNORE INTO post_tag_queue(post_id) SELECT id FROM posts');
                 $changes[] = '新增文章标签索引表';
@@ -394,6 +380,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$databaseIsNewer) {
             if ($db->inTransaction()) {
                 $db->rollBack();
             }
+            error_log('SBlog database update failed: ' . $exception->getMessage());
             $error = '升级失败：' . $exception->getMessage();
         }
     }

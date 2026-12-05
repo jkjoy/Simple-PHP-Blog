@@ -1,7 +1,8 @@
 RewriteEngine On
 
 RewriteRule (^|/)\. - [F,L]
-RewriteRule ^(?:data|cache)/ - [F,L,NC]
+RewriteRule ^(?:data|cache|tests|store|Backup)/ - [F,L,NC]
+RewriteRule ^uploads/.*\.(?:php[0-9]*|phtml|phar|cgi|pl|py|rb|asp|aspx|jsp)(?:[./]|$) - [F,L,NC]
 RewriteRule ^(?:themes|plugins)/(?!.*\.(?:css|js|mjs|png|jpe?g|gif|webp|avif|svg|ico|eot|ttf|otf|woff2?|xml|webmanifest|mp3|ogg|wav|mp4|webm)$) - [F,L,NC]
 
 RewriteCond %{REQUEST_FILENAME} !-f

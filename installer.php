@@ -5,8 +5,31 @@ const SBI_REPOSITORY = 'jkjoy/Simple-PHP-Blog';
 const SBI_RELEASE_API = 'https://api.github.com/repos/' . SBI_REPOSITORY . '/releases/latest';
 const SBI_MAX_PACKAGE_BYTES = 67108864;
 const SBI_MAX_EXTRACTED_BYTES = 268435456;
+const SBI_MAX_FILES = 3000;
 
+$sbiSecure = ((string)($_SERVER['HTTPS'] ?? '') !== '' && strtolower((string)$_SERVER['HTTPS']) !== 'off')
+    || (string)($_SERVER['SERVER_PORT'] ?? '') === '443';
+$sbiCookiePath = rtrim(str_replace('\\', '/', dirname(str_replace('\\', '/', (string)($_SERVER['SCRIPT_NAME'] ?? '/installer.php')))), '/');
+$sbiCookiePath = $sbiCookiePath === '' || $sbiCookiePath === '.' ? '/' : $sbiCookiePath . '/';
+ini_set('session.use_strict_mode', '1');
+ini_set('session.use_only_cookies', '1');
+ini_set('session.use_trans_sid', '0');
+session_set_cookie_params([
+    'lifetime' => 0,
+    'path' => $sbiCookiePath,
+    'secure' => $sbiSecure,
+    'httponly' => true,
+    'samesite' => 'Lax',
+]);
 session_start();
+
+if (!headers_sent()) {
+    header('X-Frame-Options: DENY');
+    header('X-Content-Type-Options: nosniff');
+    header('Referrer-Policy: no-referrer');
+    header('Cache-Control: private, no-store, max-age=0');
+    header('Pragma: no-cache');
+}
 
 function sbi_h(string|int $value): string
 {
@@ -120,6 +143,21 @@ function sbi_curl_trust_options(): array
     return [];
 }
 
+function sbi_curl_options(int $connectTimeout, int $timeout, array $extra = []): array
+{
+    return array_replace([
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_MAXREDIRS => 5,
+        CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+        CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_CONNECTTIMEOUT => $connectTimeout,
+        CURLOPT_TIMEOUT => $timeout,
+        CURLOPT_USERAGENT => 'Simple-PHP-Blog-Installer/1.0',
+    ], $extra, sbi_curl_trust_options());
+}
+
 function sbi_latest_release(bool $refresh = false): array
 {
     $cached = $_SESSION['sbi_release'] ?? null;
@@ -131,14 +169,10 @@ function sbi_latest_release(bool $refresh = false): array
     }
 
     $curl = curl_init(SBI_RELEASE_API);
-    curl_setopt_array($curl, array_replace([
+    curl_setopt_array($curl, sbi_curl_options(5, 15, [
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_FOLLOWLOCATION => true,
-        CURLOPT_CONNECTTIMEOUT => 5,
-        CURLOPT_TIMEOUT => 15,
-        CURLOPT_USERAGENT => 'Simple-PHP-Blog-Installer/1.0',
         CURLOPT_HTTPHEADER => ['Accept: application/vnd.github+json', 'X-GitHub-Api-Version: 2022-11-28'],
-    ], sbi_curl_trust_options()));
+    ]));
     $body = curl_exec($curl);
     $status = (int)curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
     $error = curl_error($curl);
@@ -150,19 +184,20 @@ function sbi_latest_release(bool $refresh = false): array
     }
     $version = trim((string)($data['tag_name'] ?? ''));
     $downloadUrl = trim((string)($data['zipball_url'] ?? ''));
-    $host = strtolower((string)parse_url($downloadUrl, PHP_URL_HOST));
-    if ($version === '' || !filter_var($downloadUrl, FILTER_VALIDATE_URL) || $host !== 'api.github.com') {
+    $parts = parse_url($downloadUrl);
+    $scheme = strtolower((string)($parts['scheme'] ?? ''));
+    $host = strtolower((string)($parts['host'] ?? ''));
+    if ($version === '' || !filter_var($downloadUrl, FILTER_VALIDATE_URL) || !is_array($parts)
+        || isset($parts['user']) || isset($parts['pass']) || $scheme !== 'https' || $host !== 'api.github.com') {
         throw new RuntimeException(sbi_t('GitHub Release 信息不完整或下载地址无效。', 'The GitHub Release metadata is incomplete or its download URL is invalid.'));
     }
 
-    $release = [
+    return $_SESSION['sbi_release'] = [
         'version' => $version,
         'download_url' => $downloadUrl,
         'published_at' => trim((string)($data['published_at'] ?? '')),
         'checked_at' => time(),
     ];
-    $_SESSION['sbi_release'] = $release;
-    return $release;
 }
 
 function sbi_remove_tree(string $directory): void
@@ -182,23 +217,23 @@ function sbi_remove_tree(string $directory): void
 
 function sbi_validate_zip(ZipArchive $zip): void
 {
+    if ($zip->numFiles < 1 || $zip->numFiles > SBI_MAX_FILES) {
+        throw new RuntimeException(sbi_t('安装包文件数量超出安全限制。', 'The package file count exceeds the safety limit.'));
+    }
     $extractedBytes = 0;
     for ($index = 0; $index < $zip->numFiles; $index++) {
         $name = str_replace('\\', '/', (string)$zip->getNameIndex($index));
-        if ($name === '' || str_contains($name, "\0") || str_starts_with($name, '/') || preg_match('/^[A-Za-z]:\//', $name)) {
+        if ($name === '' || str_contains($name, "\0") || str_starts_with($name, '/') || preg_match('/^[A-Za-z]:/', $name)) {
             throw new RuntimeException(sbi_t('安装包包含不安全的文件路径。', 'The package contains an unsafe file path.'));
         }
         foreach (explode('/', trim($name, '/')) as $segment) {
-            if ($segment === '..') {
+            if ($segment === '' || $segment === '.' || $segment === '..' || str_contains($segment, ':')) {
                 throw new RuntimeException(sbi_t('安装包包含目录穿越路径。', 'The package contains a directory traversal path.'));
             }
         }
         $attributes = 0;
-        if ($zip->getExternalAttributesIndex($index, $system, $attributes)) {
-            $type = ($attributes >> 16) & 0xF000;
-            if ($type === 0xA000) {
-                throw new RuntimeException(sbi_t('安装包不能包含符号链接。', 'The package must not contain symbolic links.'));
-            }
+        if ($zip->getExternalAttributesIndex($index, $system, $attributes) && (($attributes >> 16) & 0xF000) === 0xA000) {
+            throw new RuntimeException(sbi_t('安装包不能包含符号链接。', 'The package must not contain symbolic links.'));
         }
         $stat = $zip->statIndex($index);
         $extractedBytes += is_array($stat) ? max(0, (int)($stat['size'] ?? 0)) : 0;
@@ -259,29 +294,28 @@ function sbi_deploy_release(array $release): int
         }
         $downloaded = 0;
         $tooLarge = false;
-        $curl = curl_init((string)$release['download_url']);
-        curl_setopt_array($curl, array_replace([
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_CONNECTTIMEOUT => 8,
-            CURLOPT_TIMEOUT => 120,
-            CURLOPT_USERAGENT => 'Simple-PHP-Blog-Installer/1.0',
-            CURLOPT_HTTPHEADER => ['Accept: application/vnd.github+json'],
-            CURLOPT_WRITEFUNCTION => static function ($curlHandle, string $chunk) use ($handle, &$downloaded, &$tooLarge): int {
-                $length = strlen($chunk);
-                $downloaded += $length;
-                if ($downloaded > SBI_MAX_PACKAGE_BYTES) {
-                    $tooLarge = true;
-                    return 0;
-                }
-                $written = fwrite($handle, $chunk);
-                return $written === false ? 0 : $written;
-            },
-        ], sbi_curl_trust_options()));
-        $ok = curl_exec($curl);
-        $status = (int)curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
-        $error = curl_error($curl);
-        curl_close($curl);
-        fclose($handle);
+        try {
+            $curl = curl_init((string)$release['download_url']);
+            curl_setopt_array($curl, sbi_curl_options(8, 120, [
+                CURLOPT_HTTPHEADER => ['Accept: application/vnd.github+json'],
+                CURLOPT_WRITEFUNCTION => static function ($curlHandle, string $chunk) use ($handle, &$downloaded, &$tooLarge): int {
+                    $length = strlen($chunk);
+                    $downloaded += $length;
+                    if ($downloaded > SBI_MAX_PACKAGE_BYTES) {
+                        $tooLarge = true;
+                        return 0;
+                    }
+                    $written = fwrite($handle, $chunk);
+                    return $written === false ? 0 : $written;
+                },
+            ]));
+            $ok = curl_exec($curl);
+            $status = (int)curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+            $error = curl_error($curl);
+            curl_close($curl);
+        } finally {
+            fclose($handle);
+        }
         if ($tooLarge) {
             throw new RuntimeException(sbi_t('安装包超过 64 MB 安全限制。', 'The package exceeds the 64 MB safety limit.'));
         }
@@ -368,9 +402,9 @@ function sbi_deploy_release(array $release): int
     }
 }
 
-$checks = sbi_environment_checks();
-$environmentReady = sbi_environment_ready($checks);
 $appState = sbi_app_state();
+$checks = $appState === 'installed' ? [] : sbi_environment_checks();
+$environmentReady = $checks !== [] && sbi_environment_ready($checks);
 $release = null;
 $error = '';
 $completed = isset($_GET['done']) && is_array($_SESSION['sbi_completed'] ?? null);
@@ -379,6 +413,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     try {
         if (!hash_equals(sbi_csrf_token(), (string)($_POST['csrf_token'] ?? ''))) {
             throw new RuntimeException(sbi_t('请求已失效，请刷新页面后重试。', 'This request has expired. Refresh the page and try again.'));
+        }
+        if ($appState !== 'empty') {
+            throw new RuntimeException(sbi_t('当前目录已经存在 SBlog 程序文件，安装器不会覆盖它们。', 'SBlog files already exist in this directory. The installer will not overwrite them.'));
         }
         if (!$environmentReady) {
             throw new RuntimeException(sbi_t('服务器环境尚未满足安装要求。', 'The server does not meet the installation requirements yet.'));
@@ -532,6 +569,7 @@ if ($completed) {
       </div>
 
       <div class="content">
+        <?php if ($checks !== []): ?>
         <section class="checks" aria-labelledby="checks-title">
           <div class="section-heading">
             <h2 id="checks-title"><?= sbi_h(sbi_t('服务器检查', 'Server checks')) ?></h2>
@@ -547,6 +585,7 @@ if ($completed) {
             <?php endforeach; ?>
           </ul>
         </section>
+        <?php endif; ?>
 
         <aside class="action-panel" aria-live="polite">
           <?php if ($error !== ''): ?><div class="alert" role="alert"><?= sbi_h($error) ?></div><?php endif; ?>
@@ -577,7 +616,7 @@ if ($completed) {
     </section>
 
     <footer class="footer">
-      <span><?= sbi_h(sbi_t('目标目录', 'Target directory')) ?> <code><?= sbi_h(__DIR__) ?></code></span>
+      <?php if ($appState !== 'installed'): ?><span><?= sbi_h(sbi_t('目标目录', 'Target directory')) ?> <code><?= sbi_h(basename(__DIR__)) ?></code></span><?php endif; ?>
       <span><?= sbi_h(sbi_t('发布源', 'Release source')) ?> <?= sbi_h(SBI_REPOSITORY) ?></span>
     </footer>
   </main>
@@ -589,7 +628,7 @@ if ($completed) {
       form.addEventListener('submit', () => {
         button.disabled = true;
         button.classList.add('is-loading');
-        button.querySelector('.button-label').textContent = <?= json_encode(sbi_t('正在下载并部署…', 'Downloading and deploying…'), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?>;
+        button.querySelector('.button-label').textContent = <?= json_encode(sbi_t('正在下载并部署…', 'Downloading and deploying…'), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
       });
     })();
   </script>
