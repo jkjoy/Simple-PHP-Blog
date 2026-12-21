@@ -908,6 +908,18 @@ try {
     if (isset($db) && $db instanceof PDO && $db->inTransaction()) {
         try { $db->exec('ROLLBACK'); } catch (Throwable) {}
     }
+    // Remove the half-created database and its pointer so a failed attempt leaves no orphan files.
+    if (!is_file(INSTALL_LOCK_FILE)) {
+        $db = null;
+        $pending = is_file(INSTALL_DB_CONFIG_FILE) ? include INSTALL_DB_CONFIG_FILE : null;
+        $pendingName = is_array($pending) ? basename((string)($pending['db_file'] ?? '')) : '';
+        if (preg_match('/^blog-[a-f0-9]{16}\.sqlite$/', $pendingName) === 1) {
+            foreach (['', '-wal', '-shm'] as $suffix) {
+                @unlink(INSTALL_DATA_DIR . '/' . $pendingName . $suffix);
+            }
+            @unlink(INSTALL_DB_CONFIG_FILE);
+        }
+    }
     throw $exception;
 } finally {
     flock($installLockHandle, LOCK_UN);

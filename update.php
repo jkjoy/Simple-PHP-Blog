@@ -334,8 +334,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$databaseIsNewer) {
                 }
             }
             if (update_has_column($db, 'users', 'social_links')) {
-                $db->exec('ALTER TABLE users DROP COLUMN social_links');
-                $socialFieldsChanged = true;
+                // DROP COLUMN requires SQLite 3.35.0; older builds keep the unused legacy column.
+                $sqliteVersion = (string)$db->query('SELECT sqlite_version()')->fetchColumn();
+                if (version_compare($sqliteVersion, '3.35.0', '>=')) {
+                    $db->exec('ALTER TABLE users DROP COLUMN social_links');
+                    $socialFieldsChanged = true;
+                }
             }
             if ($socialFieldsChanged) { $changes[] = '更新用户社交平台字段'; }
 

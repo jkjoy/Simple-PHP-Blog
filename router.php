@@ -25,12 +25,22 @@ $publicExtensions = [
 ];
 $pathIsPrivate = static function (string $path) use ($publicExtensions): bool {
     $path = '/' . ltrim(str_replace('\\', '/', $path), '/');
-    foreach (explode('/', trim($path, '/')) as $segment) {
+    $isWellKnownFile = str_starts_with($path, '/.well-known/') && $path !== '/.well-known/';
+    foreach (explode('/', trim($path, '/')) as $index => $segment) {
+        if ($index === 0 && $isWellKnownFile && $segment === '.well-known') {
+            continue;
+        }
         if ($segment !== '' && str_starts_with($segment, '.')) {
             return true;
         }
     }
+    if ($isWellKnownFile && preg_match('#^/\.well-known/.*\.(?:php[0-9]*|phtml|phar|cgi|pl|py|rb|asp|aspx|jsp)(?:[./]|$)#i', $path)) {
+        return true;
+    }
     if (preg_match('#^/(?:data|cache|tests|store|Backup)(?:/|$)#i', $path)) {
+        return true;
+    }
+    if (preg_match('#^/(?:AGENTS|README|README-EN)\.md$#i', $path)) {
         return true;
     }
     if (preg_match('#^/uploads/.*\.(?:php[0-9]*|phtml|phar|cgi|pl|py|rb|asp|aspx|jsp)(?:[./]|$)#i', $path)) {

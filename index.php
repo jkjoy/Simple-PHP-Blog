@@ -23,7 +23,7 @@ session_set_cookie_params([
 ]);
 session_start();
 
-const APP_VERSION = 'v1.14.38';
+const APP_VERSION = 'v1.14.39';
 const DATABASE_SCHEMA_VERSION = 2;
 const DATABASE_MAINTENANCE_VERSION = 2;
 const DATA_DIR = __DIR__ . '/data';
@@ -604,6 +604,7 @@ function default_settings(): array
         'footer_beian' => '',
         'posts_per_page' => '6',
         'pretty_url' => '0',
+        'trusted_proxies' => '',
         'comments_enabled' => '1',
         'comments_require_approval' => '1',
         'comments_notify' => '1',
@@ -2149,7 +2150,7 @@ function install_store_extension(array $extension): array
 
 function login_rate_file(): string
 {
-    $client = (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+    $client = (function_exists('client_ip_address') ? client_ip_address() : trim((string)($_SERVER['REMOTE_ADDR'] ?? ''))) ?: 'unknown';
     return CACHE_DIR . '/login-' . hash('sha256', $client) . '.json';
 }
 
@@ -2160,7 +2161,7 @@ function login_rate_state(bool $recordFailure = false, bool $clear = false): arr
 
 function password_reset_rate_file(): string
 {
-    $client = (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+    $client = (function_exists('client_ip_address') ? client_ip_address() : trim((string)($_SERVER['REMOTE_ADDR'] ?? ''))) ?: 'unknown';
     return CACHE_DIR . '/password-reset-rate-' . hash('sha256', $client) . '.json';
 }
 
@@ -4922,6 +4923,118 @@ function pull_comment_notice(int $postId): ?array
     return is_array($notice) ? $notice : null;
 }
 
+function valid_trusted_proxy_entry(string $entry): bool
+{
+    $entry = trim($entry);
+    if ($entry === '') {
+        return false;
+    }
+    if (!str_contains($entry, '/')) {
+        return filter_var($entry, FILTER_VALIDATE_IP) !== false;
+    }
+    $parts = explode('/', $entry, 2);
+    $ip = trim($parts[0]);
+    $prefix = trim($parts[1]);
+    if ($prefix === '' || !ctype_digit($prefix)) {
+        return false;
+    }
+    $packed = @inet_pton($ip);
+    if (!is_string($packed)) {
+        return false;
+    }
+    $bits = (int)$prefix;
+    return $bits >= 0 && $bits <= strlen($packed) * 8;
+}
+
+function parse_trusted_proxies(string|array $raw): array
+{
+    $items = is_array($raw)
+        ? $raw
+        : (preg_split('/[\s,;]+/', $raw, -1, PREG_SPLIT_NO_EMPTY) ?: []);
+    $entries = [];
+    foreach ($items as $item) {
+        if (!is_scalar($item)) {
+            continue;
+        }
+        $entry = trim((string)$item);
+        if ($entry !== '' && valid_trusted_proxy_entry($entry)) {
+            $entries[] = $entry;
+        }
+    }
+    return array_values(array_unique($entries));
+}
+
+function valid_trusted_proxies(string $raw): bool
+{
+    $items = preg_split('/[\s,;]+/', trim($raw), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+    foreach ($items as $item) {
+        if (!valid_trusted_proxy_entry($item)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function ip_matches_cidr(string $ip, string $entry): bool
+{
+    $ipBin = @inet_pton($ip);
+    if (!is_string($ipBin)) {
+        return false;
+    }
+    if (!str_contains($entry, '/')) {
+        $entryBin = @inet_pton($entry);
+        return is_string($entryBin) && $ipBin === $entryBin;
+    }
+    [$subnet, $prefix] = explode('/', $entry, 2);
+    $subnetBin = @inet_pton(trim($subnet));
+    if (!is_string($subnetBin) || strlen($subnetBin) !== strlen($ipBin) || !ctype_digit(trim($prefix))) {
+        return false;
+    }
+    $bits = (int)trim($prefix);
+    if ($bits < 0 || $bits > strlen($ipBin) * 8) {
+        return false;
+    }
+    $fullBytes = intdiv($bits, 8);
+    $remainingBits = $bits % 8;
+    if ($fullBytes > 0 && substr($ipBin, 0, $fullBytes) !== substr($subnetBin, 0, $fullBytes)) {
+        return false;
+    }
+    if ($remainingBits === 0) {
+        return true;
+    }
+    $mask = (0xFF << (8 - $remainingBits)) & 0xFF;
+    return (ord($ipBin[$fullBytes]) & $mask) === (ord($subnetBin[$fullBytes]) & $mask);
+}
+
+function ip_is_trusted_proxy(string $ip, array $trustedProxies): bool
+{
+    foreach ($trustedProxies as $entry) {
+        if (ip_matches_cidr($ip, $entry)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function trusted_proxy_entries(): array
+{
+    static $configProxies = null;
+    if ($configProxies === null) {
+        $configProxies = [];
+        if (defined('DB_CONFIG_FILE') && is_file(DB_CONFIG_FILE)) {
+            $config = include DB_CONFIG_FILE;
+            if (is_array($config) && isset($config['trusted_proxies']) && (is_string($config['trusted_proxies']) || is_array($config['trusted_proxies']))) {
+                $configProxies = parse_trusted_proxies($config['trusted_proxies']);
+            }
+        }
+    }
+    $entries = $configProxies;
+    if (function_exists('setting')) {
+        $entries = array_merge($entries, parse_trusted_proxies(setting('trusted_proxies', '')));
+    }
+    return array_values(array_unique($entries));
+}
+
 function client_ip_hash(): string
 {
     $address = client_ip_address();
@@ -4930,8 +5043,30 @@ function client_ip_hash(): string
 
 function client_ip_address(): string
 {
-    $address = trim((string)($_SERVER['REMOTE_ADDR'] ?? ''));
-    return filter_var($address, FILTER_VALIDATE_IP) ? $address : '';
+    $remote = trim((string)($_SERVER['REMOTE_ADDR'] ?? ''));
+    if (!filter_var($remote, FILTER_VALIDATE_IP)) {
+        return '';
+    }
+    $trustedProxies = trusted_proxy_entries();
+    if ($trustedProxies === [] || !ip_is_trusted_proxy($remote, $trustedProxies)) {
+        return $remote;
+    }
+    $forwarded = trim((string)($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''));
+    if ($forwarded === '') {
+        return $remote;
+    }
+    $hops = array_reverse(array_map('trim', explode(',', $forwarded)));
+    $lastValid = $remote;
+    foreach ($hops as $hop) {
+        if (!filter_var($hop, FILTER_VALIDATE_IP)) {
+            return $lastValid;
+        }
+        $lastValid = $hop;
+        if (!ip_is_trusted_proxy($hop, $trustedProxies)) {
+            return $hop;
+        }
+    }
+    return $lastValid;
 }
 
 function send_site_mail(string $recipient, string $subject, string $body): bool
@@ -5006,7 +5141,7 @@ function send_approved_reply_notices(array $commentIds): void
 
 function comment_rate_file(): string
 {
-    $address = (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+    $address = client_ip_address() ?: 'unknown';
     return CACHE_DIR . '/comment-' . hash('sha256', $address) . '.json';
 }
 
@@ -5312,8 +5447,16 @@ function fetch_posts_by_tag_slug(string $slug): array
     }
 
     sync_post_tags();
-    // An unknown slug may belong to a label that has not claimed one yet; the public index assigns those.
-    $label = tag_meta_cache()['slugs'][$slug] ?? array_column(tag_index_data(), 'label', 'slug')[$slug] ?? null;
+    $label = tag_meta_cache()['slugs'][$slug] ?? null;
+    if ($label === null) {
+        // Only fall back to legacy index registration when unregistered post_tags labels actually exist.
+        $hasUnregistered = val(
+            'SELECT 1 FROM post_tags t LEFT JOIN tag_meta m ON m.label = t.label WHERE m.label IS NULL LIMIT 1'
+        ) !== false;
+        if ($hasUnregistered) {
+            $label = array_column(tag_index_data(), 'label', 'slug')[$slug] ?? null;
+        }
+    }
     if ($label === null) {
         return [];
     }
@@ -5490,6 +5633,12 @@ function save_post(array $data, ?int $id = null): int
             'UPDATE posts SET kind = ?, post_format = ?, category_id = ?, slug = ?, title = ?, tags = ?, excerpt = ?, content = ?, content_password_hash = ?, status = ?, published_at = ?, is_pinned = ?, allow_comments = ?, updated_at = ? WHERE id = ?',
             array_merge($values, [$now, $id])
         );
+        if (content_kind($data) === 'post') {
+            sync_post_tags();
+            foreach (post_tags($data) as $tagLabel) {
+                tag_slug_for_label($tagLabel);
+            }
+        }
         plugin_action('post_saved', ['post_id' => $id, 'created' => false, 'data' => $data]);
         return $id;
     }
@@ -5499,6 +5648,12 @@ function save_post(array $data, ?int $id = null): int
         array_merge([(int)(current_admin()['id'] ?? 0)], $values, [$now, $now])
     );
     $postId = (int)db()->lastInsertId();
+    if (content_kind($data) === 'post') {
+        sync_post_tags();
+        foreach (post_tags($data) as $tagLabel) {
+            tag_slug_for_label($tagLabel);
+        }
+    }
     plugin_action('post_saved', ['post_id' => $postId, 'created' => true, 'data' => $data]);
     return $postId;
 }
@@ -5600,13 +5755,17 @@ function render_layout(string $title, string $content, array $options = []): voi
 
     $themeLayout = $mode === 'public' ? active_theme_file('layout.php') : '';
     if ($themeLayout !== '') {
+        $layoutBufferLevel = ob_get_level();
         ob_start();
         try {
             require $themeLayout;
             echo (string)ob_get_clean();
             exit;
         } catch (Throwable $exception) {
-            ob_end_clean();
+            // A theme may have opened nested buffers before failing; discard all of them.
+            while (ob_get_level() > $layoutBufferLevel) {
+                ob_end_clean();
+            }
             error_log('Theme layout failed: ' . $exception->getMessage());
         }
     }
@@ -8356,6 +8515,7 @@ function admin_settings_values(string $section, array $input): array
             'site_url' => $value('site_url'),
             'favicon_url' => $value('favicon_url') ?: default_settings()['favicon_url'],
             'site_timezone' => array_key_exists('site_timezone', $input) ? $value('site_timezone') : site_timezone(),
+            'trusted_proxies' => array_key_exists('trusted_proxies', $input) ? $value('trusted_proxies') : setting('trusted_proxies'),
         ],
         'reading' => [
             'posts_per_page' => (string)max(1, min(24, (int)$value('posts_per_page', default_settings()['posts_per_page']))),
@@ -8439,6 +8599,11 @@ function render_admin_settings_page(): void
                 <p class="field-hint"><?= h(sblog_t('RSS 会优先使用此地址；找回密码和邮件通知需要有效的站点地址。子目录部署请包含完整路径。')) ?></p>
               </div>
               <div class="field"><label for="favicon_url"><?= h(sblog_t('Favicon 地址')) ?></label><input id="favicon_url" name="favicon_url" value="<?= h(setting('favicon_url', 'favicon.png')) ?>" placeholder="favicon.png"><p class="field-hint"><?= h(sblog_t('默认使用项目根目录的 {file}，也可以填写完整图片 URL 或站内绝对路径。', ['file' => 'favicon.png'])) ?></p></div>
+              <div class="field">
+                <label for="trusted_proxies"><?= h(sblog_t('可信代理 IP')) ?></label>
+                <input id="trusted_proxies" name="trusted_proxies" type="text" value="<?= h(setting('trusted_proxies')) ?>" placeholder="127.0.0.1, ::1, 10.0.0.0/8">
+                <p class="field-hint"><?= h(sblog_t('仅在站点位于 Nginx、Cloudflare 等反向代理之后时填写（多个 IP 或 CIDR 用逗号分隔）；留空则始终使用直连 IP。')) ?></p>
+              </div>
               <?php elseif ($section === 'reading'): ?>
               <div class="field">
                 <label for="posts_per_page"><?= h(sblog_t('首页每页文章数')) ?></label>
@@ -9466,6 +9631,10 @@ switch ($action) {
         }
         if (isset($values['site_timezone']) && !in_array($values['site_timezone'], timezone_identifiers_list(), true)) {
             set_flash('error', sblog_t('所选时区无效，请重新选择。'));
+            redirect_to($returnUrl, 303);
+        }
+        if (isset($values['trusted_proxies']) && $values['trusted_proxies'] !== '' && !valid_trusted_proxies($values['trusted_proxies'])) {
+            set_flash('error', sblog_t('可信代理 IP 格式无效，请填写合法的 IP 或 CIDR（如 127.0.0.1, 10.0.0.0/8）。'));
             redirect_to($returnUrl, 303);
         }
         if ($legacyForm || $section === 'general') {
